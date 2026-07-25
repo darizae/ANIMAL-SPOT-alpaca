@@ -1,18 +1,24 @@
 {
   "globals": {
-    "src_dir": "/projects/extern/kisski/kisski-alpaca-2/dir.project/repos/ANIMAL-SPOT-alpaca/ANIMAL-SPOT",
-    "data_root": "/projects/extern/kisski/kisski-alpaca-2/dir.project/repos/ANIMAL-SPOT-alpaca/data/training_corpus_v1",
-    "runs_root": "/projects/extern/kisski/kisski-alpaca-2/dir.project/repos/ANIMAL-SPOT-alpaca/TRAINING/runs",
     "sequence_len": 400,
     "n_fft": 2048,
     "hop_length": 1024,
-    "slurm": {
-      "partition": "kisski",
-      "gpus": "A100:2",
-      "cpus": 8,
-      "nodes": 1,
-      "time": "00:15:00",
-      "account": "kisski-alpaca-2"
-    }
+    "sr": 48000,
+    "max_train_epochs": 40,
+    "epochs_per_eval": 2,
+    "batch_size": 16,
+    "lr": 1e-05,
+    "beta1": 0.5,
+    "lr_patience_epochs": 8,
+    "lr_decay_factor": 0.5,
+    "early_stopping_patience_epochs": 10,
+    "freq_compression": "linear",
+    "n_freq_bins": 128,
+    "resnet": 18,
+    "conv_kernel_size": 7,
+    "num_classes": 2,
+    "max_pool": 2,
+    "fmin": 0,
+    "fmax": 4000
   }
 }

@@ -9,6 +9,7 @@ Last Access: 27.12.2022
 """
 
 import os
+import sys
 import json
 import math
 import pathlib
@@ -20,6 +21,12 @@ import torch
 import torch.onnx
 import torch.nn as nn
 import torch.optim as optim
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.pipeline_config import DeviceResolutionError, resolve_device
 
 from data.audiodataset import (
     get_audio_files_from_dir,
@@ -138,7 +145,14 @@ parser.add_argument(
     "--no_cuda",
     dest="cuda",
     action="store_false",
-    help="Do not use cuda to train model.",
+    help="Deprecated alias for --device cpu when --device is not supplied.",
+)
+
+parser.add_argument(
+    "--device",
+    choices=["auto", "cpu", "cuda", "mps"],
+    default=None,
+    help="Execution device. 'auto' prefers CUDA, then MPS, then CPU.",
 )
 
 parser.add_argument(
@@ -266,13 +280,21 @@ parser.add_argument(
 )
 
 ARGS = parser.parse_args()
-ARGS.cuda = torch.cuda.is_available() and ARGS.cuda
-ARGS.device = torch.device("cuda") if ARGS.cuda else torch.device("mps")
+try:
+    DEVICE_SELECTION = resolve_device(ARGS.device, torch_module=torch, no_cuda=ARGS.cuda)
+except DeviceResolutionError as exc:
+    parser.error(str(exc))
+ARGS.requested_device = DEVICE_SELECTION.requested
+ARGS.resolved_device = DEVICE_SELECTION.resolved
+ARGS.cuda = ARGS.resolved_device == "cuda"
+ARGS.device = torch.device(ARGS.resolved_device)
 
 if ARGS.conv_kernel_size is not None and len(ARGS.conv_kernel_size):
     ARGS.conv_kernel_size = ARGS.conv_kernel_size[0]
 
 log = Logger("TRAIN", ARGS.debug, ARGS.log_dir)
+log.info("Requested device: %s", ARGS.requested_device)
+log.info("Resolved device: %s", ARGS.resolved_device)
 
 """
 Get audio all audio files from the given data directory except they are broken.
@@ -458,7 +480,7 @@ if __name__ == "__main__":
             shuffle=True,
             num_workers=ARGS.num_workers,
             drop_last=False if split == "val" or split == "test" else True,
-            pin_memory=True,
+            pin_memory=ARGS.device.type == "cuda",
         )
         for split in split_fracs.keys()
     }

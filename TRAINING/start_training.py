@@ -1,5 +1,4 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
+#!/usr/bin/env python3
 
 """
 Module: start_training.py
@@ -8,72 +7,76 @@ Institution: Friedrich-Alexander-University Erlangen-Nuremberg, Department of Co
 Last Access: 27.12.2022
 """
 
-import os
-import re
-import sys
+from __future__ import annotations
+
 import logging
+import subprocess
+import sys
+from pathlib import Path
 
-class setup_training(object):
-    
-    def __init__(self, config, log_level="debug"):
-        self.logger = None
-        self.config_path = config
-        self.config_data = dict()
-        self.log_level = log_level
-        self.loglevels = ["debug", "error", "warning", "info"]
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-    def init_logger(self):
-        self.logger = logging.getLogger('training animal-spot')
-        stream_handler = logging.StreamHandler()
-        if self.log_level.lower() == self.loglevels[0]:
-            self.logger.setLevel(logging.DEBUG)
-            stream_handler.setLevel(logging.DEBUG)
-        elif self.log_level.lower() == self.loglevels[1]:
-            self.logger.setLevel(logging.ERROR)
-            stream_handler.setLevel(logging.ERROR)
-        elif self.log_level.lower() == self.loglevels[2]:
-            self.logger.setLevel(logging.WARNING)
-            stream_handler.setLevel(logging.WARNING)
-        elif self.log_level.lower() == self.loglevels[3]:
-            self.logger.setLevel(logging.INFO)
-            stream_handler.setLevel(logging.INFO)
-        else:
-            self.logger.setLevel(logging.DEBUG)
-            stream_handler.setLevel(logging.DEBUG)
-        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-        stream_handler.setFormatter(formatter)
-        self.logger.addHandler(stream_handler)
-    
-    def read_config(self):
-        config_file = open(self.config_path, 'r')
-        for element in config_file:
-            if element[0] != "#" and element[0] != " " and element[0] != "" and element[0] != "\n":
-                key = element.strip().split("=")[0]
-                value = element.strip().split("=")[1]
-                if value == "true":
-                    self.config_data[key] = ""
-                elif value == "false":
-                    continue
-                else:
-                    self.config_data[key] = value
-        self.logger.info("Config Data: " + str(self.config_data))
-                
-    def start_training(self):
-        train_cmd = "python -W ignore::UserWarning "+self.config_data["src_dir"]+"/main.py"
-        for key in self.config_data:
-            if key != "src_dir":
-                train_cmd = train_cmd + " " + "--" + key + " " + self.config_data.get(key)
-        train_cmd = re.sub(r'\s+', " ", train_cmd).strip()
-        self.logger.info("Training Command: " + train_cmd)
-        self.logger.info("Start Training!!!")
-        os.system(train_cmd)
-        
+from tools.pipeline_config import config_to_argv, parse_key_value_config
 
-if __name__ == '__main__':
-    if len(sys.argv) == 2:
-        trainer = setup_training(config=sys.argv[1])
-        trainer.init_logger()
-        trainer.read_config()
-        trainer.start_training()
-    else:
-        raise Exception('Invalid Number of Cmd Parameter. Only one argument -> path of config file')
+
+LOG_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
+
+
+def build_logger(name: str, log_level: str) -> logging.Logger:
+    logger = logging.getLogger(name)
+    logger.handlers.clear()
+    logger.propagate = False
+    level = LOG_LEVELS.get(log_level.lower(), logging.DEBUG)
+    logger.setLevel(level)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setLevel(level)
+    stream_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    )
+    logger.addHandler(stream_handler)
+    return logger
+
+
+def run_training(config_path: Path, log_level: str = "debug") -> int:
+    logger = build_logger("training animal-spot", log_level)
+    config_data = parse_key_value_config(config_path)
+    logger.info("Config Data: %s", dict(config_data))
+
+    if "src_dir" not in config_data:
+        raise KeyError(f"{config_path} lacks src_dir")
+
+    src_dir = Path(config_data["src_dir"])
+    command = [
+        sys.executable,
+        "-W",
+        "ignore::UserWarning",
+        str(src_dir / "main.py"),
+        *config_to_argv(config_data, skip_keys={"src_dir"}),
+    ]
+    logger.info("Training Command: %s", command)
+    logger.info("Start Training!!!")
+    try:
+        subprocess.run(command, cwd=REPO_ROOT, check=True)
+    except subprocess.CalledProcessError as exc:
+        logger.error("Training failed with exit code %s", exc.returncode)
+        return exc.returncode
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        raise SystemExit(
+            "Invalid Number of Cmd Parameter. Only one argument -> path of config file"
+        )
+    return run_training(Path(argv[1]).resolve())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

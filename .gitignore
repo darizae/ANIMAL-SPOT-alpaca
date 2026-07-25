@@ -1,41 +1,28 @@
-# Ignore Python bytecode and cache
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 
-# Ignore virtual environments
-venv/
+.env
 .venv/
+venv/
 env/
-.env/
 
-data/
-
-# Ignore JetBrains IDE project files (PyCharm, IntelliJ, etc.)
-.idea/
-.idea/**
-
-# Ignore Mac system files
 .DS_Store
-
-# Ignore Windows system files
 Thumbs.db
+.idea/
 
-# Optionally ignore logs
 *.log
 
-dist/
-build/
-*.egg-info/
-
-*.env
-
+data/
+TRAINING/cfg/
 TRAINING/runs/
-TRAINING/server_runs/
-job_logs/
-PREDICTION/runs/
-PREDICTION/server_runs/
-EVALUATION/evaluation_annotations/
-
-alpaca_data/
-
-BENCHMARK/
+TRAINING/pipeline_logs/
+TRAINING/pipeline_state/
+BENCHMARK/cfg/
+BENCHMARK/runs/
+BENCHMARK/pipeline_logs/
+BENCHMARK/pipeline_state/
+BENCHMARK/metrics.csv
+BENCHMARK/metrics_per_tape.csv

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
-from datetime import datetime
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
@@ -12,266 +12,307 @@ import numpy as np
 import pandas as pd
 import soundfile as sf
 
-import warnings
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-try:
-    from sklearn.exceptions import InconsistentVersionWarning
+from tools.pipeline_config import atomic_write_json
 
-    warnings.filterwarnings("ignore", category=InconsistentVersionWarning)
-except Exception:
-    pass
+sys.path.append(str(Path(__file__).resolve().parents[0]))
+from audio_features import mfcc_summary, raven_robust_features
 
-# Reuse in-repo feature code
-sys.path.append(str(Path(__file__).resolve().parents[0]))  # random_forest/
-from audio_features import raven_robust_features, mfcc_summary
-
-
-
-# ───────────────────────────── helpers ──────────────────────────────
-
-_WAV_FROM_TABLE = re.compile(
-    r"^(?P<stem>.+?)_predict_output(?:\.log)?\.annotation\.result\.txt$",
-    re.IGNORECASE,
-)
 
 SEL_HEADER = [
-    "Selection", "View", "Channel",
-    "Begin time (s)", "End time (s)", "Low Freq (Hz)", "High Freq (Hz)",
-    "CNN logit (mean)", "Sound type", "Comments"
+    "Selection",
+    "View",
+    "Channel",
+    "Begin time (s)",
+    "End time (s)",
+    "Low Freq (Hz)",
+    "High Freq (Hz)",
+    "CNN logit (mean)",
+    "Sound type",
+    "Comments",
 ]
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        handle.write(text)
+        temp_path = Path(handle.name)
+    temp_path.replace(path)
+
+
+def atomic_write_dataframe(path: Path, frame: pd.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temp_path = Path(handle.name)
+    frame.to_csv(temp_path, index=False)
+    temp_path.replace(path)
+
+
+def parse_kv_cfg(path: Path) -> dict[str, str]:
+    config: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        config[key.strip()] = value.strip()
+    return config
+
+
 def read_sel_table(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path, sep="\t", dtype=str)
+    frame = pd.read_csv(path, sep="\t", dtype=str)
+    if "CNN logit (mean)" not in frame.columns:
+        frame["CNN logit (mean)"] = np.nan
 
-    # ensure optional CNN column exists
-    if "CNN logit (mean)" not in df.columns:
-        df["CNN logit (mean)"] = np.nan
-
-    needed = {"Selection", "Begin time (s)", "End time (s)", "Low Freq (Hz)", "High Freq (Hz)"}
-    missing = needed - set(df.columns)
+    required = {"Selection", "Begin time (s)", "End time (s)", "Low Freq (Hz)", "High Freq (Hz)"}
+    missing = required - set(frame.columns)
     if missing:
-        raise ValueError(f"{path.name} missing columns: {missing}")
+        raise ValueError(f"{path.name} missing columns: {sorted(missing)}")
 
-    # sanity-check numeric columns
-    for col in ["Begin time (s)", "End time (s)", "Low Freq (Hz)", "High Freq (Hz)"]:
-        bad = pd.to_numeric(df[col], errors="coerce").isna()
-        if bad.any():
-            example = df.loc[bad, ["Selection", col]].head()
-            raise ValueError(
-                f"{path.name}: non-numeric values in '{col}'. "
-                f"Examples:\n{example.to_string(index=False)}"
-            )
-
-    return df
+    for column in ["Begin time (s)", "End time (s)", "Low Freq (Hz)", "High Freq (Hz)"]:
+        converted = pd.to_numeric(frame[column], errors="coerce")
+        if converted.isna().any():
+            raise ValueError(f"{path.name} has non-numeric values in {column}")
+    return frame
 
 
-def derive_wave_from_table_name(txt_path: Path) -> str:
-    """Extract original tape WAV name from evaluation table filename."""
-    m = _WAV_FROM_TABLE.match(txt_path.name)
-    if m:
-        return f"{m.group('stem')}.wav"
-    stem = txt_path.stem.split("_predict_output")[0]
-    return f"{stem}.wav"
+def derive_wave_from_table_name(path: Path) -> str:
+    stem = path.name.removesuffix(".annotation.result.txt")
+    if stem.endswith("_predict_output.log"):
+        return stem.removesuffix("_predict_output.log") + ".wav"
+    if stem.endswith("_predict_output"):
+        return stem.removesuffix("_predict_output") + ".wav"
+    raise ValueError(f"Unexpected selection table filename: {path.name}")
 
 
 def load_wave(audio_root: Path, wave_name: str) -> tuple[np.ndarray, int]:
-    """
-    Resolve the real WAV for a base like '388_20250204_2nd_Obs.wav' in a folder that
-    contains files such as '388_20250204_2nd_Obs.wav_0_3578.wav' or
-    'UNKN_20250203_05.23.wav_0_3593.wav'.
-    """
-    base = Path(wave_name).stem  # '388_20250204_2nd_Obs' or 'UNKN_20250203_05'
+    base = Path(wave_name).stem
     exact = audio_root / f"{base}.wav"
     if exact.exists():
-        cand = exact
+        candidate = exact
     else:
-        # 1) strongest: '<base>.wav_' prefix (common Animal-Spot export)
-        cands = sorted(audio_root.glob(f"{base}.wav_*"))
-        cands += sorted(audio_root.glob(f"{base}.WAV_*"))
-        # 2) otherwise: any file that starts with '<base>' and ends with .wav
-        if not cands:
-            cands = sorted(p for p in audio_root.glob(f"{base}*.wav"))
-            cands += sorted(p for p in audio_root.glob(f"{base}*.WAV"))
-        # 3) case-insensitive fallback
-        if not cands:
+        candidates = sorted(audio_root.glob(f"{base}.wav_*")) + sorted(audio_root.glob(f"{base}.WAV_*"))
+        if not candidates:
+            candidates = sorted(audio_root.glob(f"{base}*.wav")) + sorted(audio_root.glob(f"{base}*.WAV"))
+        if not candidates:
             low = base.lower()
-            cands = [p for p in audio_root.glob("*")
-                     if p.suffix.lower() == ".wav" and p.name.lower().startswith(low)]
-        if not cands:
-            raise FileNotFoundError(f"WAV not found: {audio_root}/{wave_name}")
+            candidates = [
+                path for path in audio_root.iterdir()
+                if path.is_file() and path.suffix.lower() == ".wav" and path.name.lower().startswith(low)
+            ]
+        if not candidates:
+            raise FileNotFoundError(f"WAV not found for {wave_name} under {audio_root}")
+        preferred = [path for path in candidates if path.name.lower().startswith(f"{base.lower()}.wav_")]
+        candidate = sorted(preferred or candidates, key=lambda path: (len(path.name), path.name))[0]
 
-        # Prefer ones that explicitly contain '.wav_' right after the base; else shortest name
-        pref = [p for p in cands if p.name.lower().startswith(f"{base.lower()}.wav_")]
-        cand = sorted(pref, key=lambda p: (len(p.name), p.name))[0] if pref else \
-            sorted(cands, key=lambda p: (len(p.name), p.name))[0]
-
-    y, sr = sf.read(cand, always_2d=False)
-    if y.ndim > 1:
-        y = y.mean(axis=1)
-    print(f"→ using audio: {cand}")  # small breadcrumb in logs
-    return y.astype(np.float32, copy=False), sr
+    audio, sample_rate = sf.read(candidate, always_2d=False)
+    if getattr(audio, "ndim", 1) > 1:
+        audio = audio.mean(axis=1)
+    return audio.astype(np.float32, copy=False), sample_rate
 
 
-# ───────────────────────────── core ─────────────────────────────────
+def align_features(frame: pd.DataFrame, model: object) -> pd.DataFrame:
+    feature_frame = frame.drop(columns=[column for column in ["wave_file", "selection"] if column in frame.columns])
+    if hasattr(model, "feature_names_in_"):
+        for column in model.feature_names_in_:
+            if column not in feature_frame.columns:
+                feature_frame[column] = 0.0
+        feature_frame = feature_frame[list(model.feature_names_in_)]
+    return feature_frame
+
+
+def validate_features(feature_frame: pd.DataFrame) -> None:
+    numeric = feature_frame.apply(pd.to_numeric, errors="coerce")
+    if not np.isfinite(numeric.to_numpy()).all():
+        bad_columns = sorted(
+            column for column in numeric.columns
+            if not np.isfinite(numeric[column].to_numpy()).all()
+        )
+        raise ValueError(f"Non-finite RF feature values detected in columns: {bad_columns}")
+
 
 def process_run(
-        run_root: Path,
-        audio_root: Path,
-        rf_model_path: Path,
-        rf_threshold: float,
-        n_fft: int,
-        hop: int,
-        n_mfcc: int,
-        include_deltas: bool = True,
-):
-    eval_ann_dir = run_root / "evaluation" / "annotations"
-    out_root = run_root / "postrf"
-    out_ann_dir = out_root / "annotations"
-    out_feat_dir = out_root / "features_py"
-    out_ann_dir.mkdir(parents=True, exist_ok=True)
-    out_feat_dir.mkdir(parents=True, exist_ok=True)
+    run_root: Path,
+    audio_root: Path,
+    rf_model_path: Path,
+    rf_threshold: float,
+    n_fft: int,
+    hop: int,
+    n_mfcc: int,
+    include_deltas: bool = True,
+) -> None:
+    eval_annotations = run_root / "evaluation" / "annotations"
+    if not eval_annotations.is_dir():
+        raise FileNotFoundError(f"Evaluation annotations directory not found: {eval_annotations}")
 
-    sel_paths = sorted(eval_ann_dir.glob("*.annotation.result.txt"))
-    if not sel_paths:
-        raise SystemExit(f"No selection tables found in {eval_ann_dir}")
+    selection_tables = sorted(eval_annotations.glob("*.annotation.result.txt"))
+    if not selection_tables:
+        raise RuntimeError(f"No selection tables found in {eval_annotations}")
 
-    rf = joblib.load(rf_model_path)
+    model = joblib.load(rf_model_path)
+    if not hasattr(model, "predict_proba"):
+        raise TypeError(f"RF model lacks predict_proba: {rf_model_path}")
 
-    index_entries = []
+    postrf_root = run_root / "postrf"
+    annotation_root = postrf_root / "annotations"
+    feature_root = postrf_root / "features_py"
+    annotation_root.mkdir(parents=True, exist_ok=True)
+    feature_root.mkdir(parents=True, exist_ok=True)
+
+    index_entries: list[dict[str, object]] = []
     uid = 1
+    for selection_table in selection_tables:
+        source_wave = derive_wave_from_table_name(selection_table)
+        selection_frame = read_sel_table(selection_table)
+        audio, sample_rate = load_wave(audio_root, source_wave)
 
-    for sel_path in sel_paths:
-        wave_file = derive_wave_from_table_name(sel_path)
-        df = read_sel_table(sel_path)
-        y, sr = load_wave(audio_root, wave_file)
+        feature_rows: list[dict[str, object]] = []
+        for _, row in selection_frame.iterrows():
+            start_s = float(row["Begin time (s)"])
+            end_s = float(row["End time (s)"])
+            fmin = float(row.get("Low Freq (Hz)", 0.0))
+            fmax_value = row.get("High Freq (Hz)", 0.0)
+            fmax = float(fmax_value) if fmax_value not in {"", None} else None
 
-        rows = []
-        for _, r in df.iterrows():
-            start = float(r["Begin time (s)"]);
-            end = float(r["End time (s)"])
-            fmin = float(r.get("Low Freq (Hz)", 0.0))
-            fmax = float(r.get("High Freq (Hz)", 0.0)) or None
-
-            spec = raven_robust_features(y, sr, start, end, fmin=fmin, fmax=fmax,
-                                         n_fft=n_fft, hop_length=hop)
-            mfc = mfcc_summary(y, sr, start, end,
-                               n_mfcc=n_mfcc, n_fft=n_fft, hop_length=hop,
-                               include_deltas=include_deltas)
-
-            base = {"wave_file": wave_file, "selection": int(r["Selection"])}
-            if "CNN logit (mean)" in df.columns and not pd.isna(r["CNN logit (mean)"]):
-                base["cnn_logit_mean"] = float(r["CNN logit (mean)"])
-
-            feat = {**spec, **mfc}  # ALWAYS ALL FEATURES
-            rows.append({**base, **feat})
-
-        feat_df = pd.DataFrame(rows)
-        # keep features on disk for inspection
-        feat_out = out_feat_dir / f"{sel_path.stem}.features_all.csv"
-        feat_df.to_csv(feat_out, index=False)
-
-        # prepare X as model expects
-        X = feat_df.drop(columns=[c for c in ["wave_file", "selection"] if c in feat_df.columns])
-        if hasattr(rf, "feature_names_in_"):
-            # ensure model's expected columns exist (fill missing with 0) and drop extras
-            for col in rf.feature_names_in_:
-                if col not in X.columns:
-                    X[col] = 0.0
-            X = X[rf.feature_names_in_]
-
-        rf_prob = rf.predict_proba(X)[:, 1]
-        feat_df["rf_prob"] = rf_prob
-        feat_df["rf_pred"] = (rf_prob >= rf_threshold).astype(int)
-
-        kept_mask = feat_df["rf_pred"] == 1
-        kept = df.copy()
-        kept["RF prob"] = rf_prob
-        kept = kept[kept_mask]
-
-        # write filtered selection table
-        out_lines = ["\t".join(SEL_HEADER)]
-        it = 1
-        for i, r0 in kept.iterrows():
-            cnn_col = ("" if pd.isna(r0.get("CNN logit (mean)", np.nan)) else str(r0["CNN logit (mean)"]))
-            sound_type = r0.get("Sound type", "target")
-            comment = f"rf_prob={r0['RF prob']:.6f}"
-            out_lines.append(
-                f"{it}\tSpectrogram_1\t1\t{r0['Begin time (s)']}\t{r0['End time (s)']}\t"
-                f"{r0.get('Low Freq (Hz)', 0)}\t{r0.get('High Freq (Hz)', 0)}\t"
-                f"{cnn_col}\t{sound_type}\t{comment}"
+            robust = raven_robust_features(
+                audio,
+                sample_rate,
+                start_s,
+                end_s,
+                fmin=fmin,
+                fmax=fmax,
+                n_fft=n_fft,
+                hop_length=hop,
             )
-            index_entries.append({
-                "uid": uid,
-                "pred_path": str((out_ann_dir / sel_path.name).relative_to(run_root)),
-                "tape": wave_file,
-                "start_s": float(r0["Begin time (s)"]),
-                "end_s": float(r0["End time (s)"]),
-                "dur_s": round(float(r0["End time (s)"]) - float(r0["Begin time (s)"]), 3),
-                "rf_prob": float(r0["RF prob"]),
-            })
+            mfcc = mfcc_summary(
+                audio,
+                sample_rate,
+                start_s,
+                end_s,
+                n_mfcc=n_mfcc,
+                n_fft=n_fft,
+                hop_length=hop,
+                include_deltas=include_deltas,
+            )
+
+            base = {
+                "wave_file": source_wave,
+                "selection": int(row["Selection"]),
+            }
+            cnn_value = row.get("CNN logit (mean)")
+            if cnn_value is not None and not pd.isna(cnn_value) and str(cnn_value).strip() != "":
+                base["cnn_logit_mean"] = float(cnn_value)
+            feature_rows.append({**base, **robust, **mfcc})
+
+        feature_frame = pd.DataFrame(feature_rows)
+        if len(selection_frame) != len(feature_frame):
+            raise ValueError(
+                f"Selection / feature row mismatch for {selection_table.name}: "
+                f"{len(selection_frame)} vs {len(feature_frame)}"
+            )
+
+        feature_path = feature_root / f"{selection_table.stem}.features_all.csv"
+        atomic_write_dataframe(feature_path, feature_frame)
+
+        aligned_features = align_features(feature_frame, model)
+        validate_features(aligned_features)
+        probabilities = model.predict_proba(aligned_features)[:, 1]
+        if len(probabilities) != len(selection_frame):
+            raise ValueError(
+                f"Selection / probability row mismatch for {selection_table.name}: "
+                f"{len(selection_frame)} vs {len(probabilities)}"
+            )
+
+        kept_mask = probabilities >= rf_threshold
+        kept_frame = selection_frame.copy()
+        kept_frame["RF prob"] = probabilities
+        kept_frame = kept_frame[kept_mask]
+
+        lines = ["\t".join(SEL_HEADER)]
+        output_index = 1
+        for frame_index, kept_row in kept_frame.iterrows():
+            cnn_value = kept_row.get("CNN logit (mean)", np.nan)
+            cnn_text = "" if pd.isna(cnn_value) else str(cnn_value)
+            sound_type = kept_row.get("Sound type", "target")
+            comment = f"rf_prob={kept_row['RF prob']:.6f}"
+            lines.append(
+                "\t".join(
+                    [
+                        str(output_index),
+                        "Spectrogram_1",
+                        "1",
+                        str(kept_row["Begin time (s)"]),
+                        str(kept_row["End time (s)"]),
+                        str(kept_row.get("Low Freq (Hz)", 0)),
+                        str(kept_row.get("High Freq (Hz)", 0)),
+                        cnn_text,
+                        str(sound_type),
+                        comment,
+                    ]
+                )
+            )
+            index_entries.append(
+                {
+                    "uid": uid,
+                    "pred_path": str((annotation_root / selection_table.name).relative_to(run_root)),
+                    "tape": source_wave,
+                    "start_s": float(kept_row["Begin time (s)"]),
+                    "end_s": float(kept_row["End time (s)"]),
+                    "dur_s": round(float(kept_row["End time (s)"]) - float(kept_row["Begin time (s)"]), 3),
+                    "rf_prob": float(kept_row["RF prob"]),
+                }
+            )
             uid += 1
-            it += 1
+            output_index += 1
 
-        out_sel = out_ann_dir / sel_path.name
-        out_sel.write_text("\n".join(out_lines) + "\n")
+        output_table = annotation_root / selection_table.name
+        atomic_write_text(output_table, "\n".join(lines) + "\n")
+        print(f"[{selection_table.name}] kept {int(kept_mask.sum())}/{len(selection_frame)} at t={rf_threshold:.2f}")
 
-        kept_count = int(kept_mask.sum())
-        print(f"[{sel_path.name}] kept {kept_count}/{len(feat_df)} at t={rf_threshold:.2f}")
-
-    meta = {
-        "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
-        "rf_model": str(rf_model_path),
-        "features": "all",
-        "rf_threshold": rf_threshold,
-        "n_entries": len(index_entries),
-        "stft": {"n_fft": n_fft, "hop": hop},
-        "mfcc": {"n_mfcc": n_mfcc, "include_deltas": bool(include_deltas)},
-    }
-    (run_root / "postrf" / "index.json").write_text(json.dumps({"meta": meta, "entries": index_entries}, indent=2))
-    print(f"✓ RF filtered selections → {run_root / 'postrf/annotations'}")
-    print(f"✓ post-RF index.json     → {run_root / 'postrf/index.json'}")
-
-
-# ───────────────────────────── CLI ──────────────────────────────────
-
-def parse_kv_cfg(path: Path) -> dict[str, str]:
-    cfg = {}
-    for ln in path.read_text().splitlines():
-        ln = ln.strip()
-        if not ln or ln.startswith("#"): continue
-        if "=" in ln:
-            k, v = ln.split("=", 1)
-            cfg[k.strip()] = v.strip()
-    return cfg
+    index_path = postrf_root / "index.json"
+    atomic_write_json(
+        index_path,
+        {
+            "meta": {
+                "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "rf_model": str(rf_model_path),
+                "features": "all",
+                "rf_threshold": rf_threshold,
+                "n_entries": len(index_entries),
+                "stft": {"n_fft": n_fft, "hop": hop},
+                "mfcc": {"n_mfcc": n_mfcc, "include_deltas": bool(include_deltas)},
+            },
+            "entries": index_entries,
+        },
+    )
+    print(f"postrf index: {index_path}")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("cfg", help="Path to rf.cfg (key=value lines) OR a BENCHMARK run_root")
-    args = ap.parse_args()
-    p = Path(args.cfg).resolve()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("cfg", help="Path to rf.cfg")
+    args = parser.parse_args(argv)
 
-    if p.is_file() and p.name.endswith(".cfg"):
-        kv = parse_kv_cfg(p)
-        run_root = Path(kv["run_root"]).resolve()
-        audio_root = Path(kv["audio_dir"]).resolve()
-        rf_model_path = Path(kv["rf_model_path"]).resolve()
-        rf_threshold = float(kv.get("rf_threshold", "0.4"))
-        n_fft = int(kv.get("n_fft", "2048"))
-        hop = int(kv.get("hop", "1024"))
-        n_mfcc = int(kv.get("n_mfcc", "13"))
-        include_deltas = kv.get("include_deltas", "true").lower() == "true"
-    else:
-        # quick local test defaults
-        run_root = p
-        audio_root = run_root.parents[2] / "data" / "benchmark_corpus_v1" / "labelled_recordings"
-        rf_model_path = Path("random_forest/models/rf_features_with_labels_neg1.pkl").resolve()
-        rf_threshold = 0.53
-        n_fft, hop, n_mfcc, include_deltas = 2048, 1024, 13, True
-
-    process_run(run_root, audio_root, rf_model_path, rf_threshold, n_fft, hop, n_mfcc, include_deltas)
+    config_path = Path(args.cfg).resolve()
+    if not config_path.is_file():
+        raise FileNotFoundError(f"rf.cfg not found: {config_path}")
+    config = parse_kv_cfg(config_path)
+    process_run(
+        run_root=Path(config["run_root"]).resolve(),
+        audio_root=Path(config["audio_dir"]).resolve(),
+        rf_model_path=Path(config["rf_model_path"]).resolve(),
+        rf_threshold=float(config.get("rf_threshold", "0.4")),
+        n_fft=int(config.get("n_fft", "2048")),
+        hop=int(config.get("hop", "1024")),
+        n_mfcc=int(config.get("n_mfcc", "13")),
+        include_deltas=config.get("include_deltas", "true").lower() == "true",
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

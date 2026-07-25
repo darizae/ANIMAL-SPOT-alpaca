@@ -36,6 +36,7 @@ import random
 import re
 import shutil
 import sys
+import tempfile
 from collections import defaultdict, Counter
 from itertools import count
 from pathlib import Path
@@ -345,7 +346,55 @@ def check_noise_overlap(variant_index_path: Path):
     if examples:
         print("      first few overlaps:")
         for prev, curr in examples:
-            print(f"         {prev['fn']}  <->  {curr['fn']}")
+                    print(f"         {prev['fn']}  <->  {curr['fn']}")
+
+
+def validate_corpus_entries(corpus: Path, entries: list[dict[str, Any]]) -> None:
+    missing_paths: list[str] = []
+    for entry in entries:
+        for key in ("clip_path", "hum_path"):
+            path = corpus / entry[key]
+            if not path.is_file():
+                missing_paths.append(str(path))
+        raw_path = entry.get("raw_path")
+        if raw_path:
+            raw_file = corpus / raw_path
+            if not raw_file.is_file():
+                missing_paths.append(str(raw_file))
+    if missing_paths:
+        raise FileNotFoundError(
+            "Corpus index references missing files:\n" + "\n".join(sorted(set(missing_paths)))
+        )
+
+
+def validate_dataset_output(dataset_dir: Path) -> None:
+    for split_name in ("train.csv", "val.csv", "test.csv"):
+        split_path = dataset_dir / split_name
+        if not split_path.is_file():
+            raise FileNotFoundError(f"Missing split file: {split_path}")
+        for raw_line in split_path.read_text(encoding="utf-8").splitlines():
+            filename = raw_line.strip()
+            if filename and not (dataset_dir / filename).is_file():
+                raise FileNotFoundError(
+                    f"{split_path} references missing WAV file: {dataset_dir / filename}"
+                )
+
+
+def swap_dataset_directory(build_dir: Path, final_dir: Path) -> None:
+    backup_dir = final_dir.with_name(final_dir.name + ".backup")
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+    if final_dir.exists():
+        final_dir.rename(backup_dir)
+    try:
+        build_dir.rename(final_dir)
+    except Exception:
+        if backup_dir.exists() and not final_dir.exists():
+            backup_dir.rename(final_dir)
+        raise
+    else:
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
 
 
 # ─────────────────────────── main ───────────────────────────────
@@ -377,29 +426,24 @@ def main():
     for active_key in active_keys:
         s_cfg = cfg["strategies"][active_key]
         strat_name = s_cfg["split_strategy"]
-
         if strat_name not in STRATEGY_FUN:
             raise ValueError(f"Unknown split strategy '{strat_name}' in config.")
+
+    with index_fp.open() as fh:
+        idx = json.load(fh)
+    entries = idx["entries"]
+    meta_clip_len = idx["meta"].get("clip_duration_s")
+    validate_corpus_entries(corpus, entries)
+
+    for active_key in active_keys:
+        s_cfg = cfg["strategies"][active_key]
+        strat_name = s_cfg["split_strategy"]
 
         print(f"\n▶️  Preparing dataset for strategy: '{active_key}'")
 
         rng = random.Random(s_cfg["seed"])
-        out_dir = corpus / f"dataset_{active_key}"
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        out_dir.mkdir(parents=True)
-
-        rng = random.Random(s_cfg["seed"])
-        out_dir = corpus / f"dataset_{active_key}"
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        out_dir.mkdir(parents=True)
-
-        #   read corpus index --------------------------------------------------
-        with index_fp.open() as fh:
-            idx = json.load(fh)
-        entries = idx["entries"]
-        meta_clip_len = idx["meta"].get("clip_duration_s")
+        final_out_dir = corpus / f"dataset_{active_key}"
+        out_dir = Path(tempfile.mkdtemp(prefix=f"{final_out_dir.name}.tmp-", dir=corpus))
 
         # build occupied map only for tapes that really exist
         tape2hums = defaultdict(list)
@@ -418,6 +462,7 @@ def main():
         uid_gen = count(1)
         wav_rows: List[dict[str, Any]] = []
         exported = Counter()
+        fallback_raw_used = False
 
         for e in entries:
             if e["quality"] < s_cfg["min_quality"]:
@@ -549,16 +594,18 @@ def main():
 
         # ---------- variant index JSON ------------------------------
         _build_variant_index(wav_rows, strat_name, out_dir)
+        validate_dataset_output(out_dir)
+        swap_dataset_directory(out_dir, final_out_dir)
 
         # ---------- summary ----------------------------------------
-        print(f"\n✅  strategy '{strat_name}' → {out_dir.relative_to(corpus)}")
+        print(f"\n✅  strategy '{strat_name}' → {final_out_dir.relative_to(corpus)}")
         print(f"   {exported['target']} targets  +  {exported['noise']} noise clips")
         for s in ("train", "val", "test"):
             print(f"   {s:<5}: {len(splits[s]):5d} wavs")
         if s_cfg["noise_mining"].get("fallback_raw", False):
             print(f"   🔁 fallback_raw was {'✅ used' if fallback_raw_used else '❌ never used'}")
 
-        variant_index_path = out_dir / "variant_index.json"
+        variant_index_path = final_out_dir / "variant_index.json"
         check_noise_overlap(variant_index_path)
 
 

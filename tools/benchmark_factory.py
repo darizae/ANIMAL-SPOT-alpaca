@@ -1,274 +1,318 @@
 #!/usr/bin/env python3
-"""
-Create prediction & evaluation config files + sbatch scripts for every trained model
-and every benchmark-variant
-
-Usage
------
-python tools/benchmark_factory.py \
-  --corpus-root    benchmark_corpus_v1 \
-  --variants-json  tools/benchmark_variants.json \
-  [--predict-in    /absolute/path/or/relative]
-"""
 from __future__ import annotations
 
-from __future__ import annotations
-
+import argparse
+import json
+import sys
+import textwrap
 from pathlib import Path
-import argparse, json, textwrap, os
-from jinja2 import Template
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.pipeline_config import (
+    atomic_write_text,
+    load_pipeline_config,
+    resolve_repo_path,
+    validate_benchmark_variants,
+)
 
 
-# ───────────────────── .env loader ────────────────────────────────────────────
-def load_dotenv_from_repo() -> Path:
-    """Load repo-root/.env into os.environ without overriding existing vars."""
-    repo_root = Path(__file__).resolve().parents[1]
-    env_path = repo_root / ".env"
-    if env_path.exists():
-        for ln in env_path.read_text().splitlines():
-            ln = ln.strip()
-            if not ln or ln.startswith("#") or "=" not in ln:
-                continue
-            k, v = ln.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
-    return repo_root
+PREDICT_TEMPLATE = textwrap.dedent(
+    """\
+    ######################################################################
+    # ANIMAL-SPOT PREDICTION CONFIG FILE
+    # Generated locally by tools/benchmark_factory.py.
+    # Inline comments explain every setting so the generated file remains
+    # readable and reusable.
+    ######################################################################
+
+    ################
+    ### src_dir = Directory containing the ANIMAL-SPOT source tree.
+    ################
+    src_dir={src_dir}
+
+    ################
+    ### debug = Enable detailed prediction logging.
+    ################
+    debug=true
+
+    ################
+    ### model_path = Trained model or checkpoint used for inference.
+    ################
+    model_path={model_path}
+
+    ################
+    ### log_dir = Directory for prediction runner logs.
+    ################
+    log_dir={prediction_log_dir}
+
+    ################
+    ### output_dir = Directory for per-file *_predict_output.log files.
+    ################
+    output_dir={prediction_output_dir}
+
+    ################
+    ### sequence_len = Sliding-window inference context in seconds.
+    ################
+    sequence_len={sequence_len}
+
+    ################
+    ### hop = Sliding-window stride in seconds.
+    ################
+    hop={hop}
+
+    ################
+    ### threshold = Probability threshold for classifying a window as target.
+    ################
+    threshold={threshold}
+
+    ################
+    ### batch_size = Number of windows processed together. This stays at 1 by default.
+    ################
+    batch_size=1
+
+    ################
+    ### num_workers = DataLoader worker processes for prediction.
+    ################
+    num_workers=1
+
+    ################
+    ### device = Requested execution device. auto prefers CUDA, then MPS, then CPU.
+    ################
+    device={device}
+
+    ################
+    ### visualize = Export spectrogram visualizations when true.
+    ################
+    visualize=false
+
+    ################
+    ### jit_load = Load the model via torch.jit when true.
+    ################
+    jit_load=false
+
+    ################
+    ### min_max_norm = Use the same normalization mode as training.
+    ################
+    min_max_norm=true
+
+    ################
+    ### latent_extract = Export hidden-layer features when true.
+    ################
+    latent_extract=false
+
+    ################
+    ### input_file = Single WAV file or a directory of top-level WAV files to predict.
+    ################
+    input_file={predict_in}
+    """
+)
 
 
-REPO_ROOT = load_dotenv_from_repo()
+EVAL_TEMPLATE = textwrap.dedent(
+    """\
+    ######################################################################
+    # ANIMAL-SPOT EVALUATION CONFIG FILE
+    # Generated locally by tools/benchmark_factory.py.
+    ######################################################################
 
-PRED_TMPL = Template(textwrap.dedent("""\
-######################################################################
-#                    ANIMAL-SPOT PREDICTION CONFIG
-######################################################################
-src_dir={{ src_dir }}
-debug=true
-model_path={{ model_path }}
-log_dir={{ out_root }}/prediction/logs
-output_dir={{ out_root }}/prediction/output
-sequence_len={{ seq_len }}
-hop={{ hop }}
-threshold={{ threshold }}
-batch_size=1
-num_workers=1
-no_cuda=false
-visualize=false
-jit_load=false
-min_max_norm=true
-latent_extract=false
-input_file={{ predict_in }}
-"""))
+    ################
+    ### prediction_dir = Directory containing *_predict_output.log files.
+    ################
+    prediction_dir={prediction_output_dir}
 
-EVAL_CFG_TMPL = Template(textwrap.dedent("""\
-######################################################################
-#                    ANIMAL-SPOT EVALUATION CONFIG
-######################################################################
-prediction_dir={{ out_root }}/prediction/output
-output_dir={{ out_root }}/evaluation/annotations
-threshold={{ threshold }}
-noise_in_anno=false
-"""))
+    ################
+    ### output_dir = Directory for Raven annotation result tables.
+    ################
+    output_dir={evaluation_output_dir}
 
-PRED_BATCH_TMPL = Template(r"""#!/bin/bash
-#SBATCH --job-name=pred_{{ model }}
-#SBATCH --partition={{ slurm_partition }}
-#SBATCH --nodes={{ slurm_nodes }}
-#SBATCH --ntasks-per-node=2
-#SBATCH --gpus-per-node={{ slurm_gpus }}
-#SBATCH --cpus-per-task={{ slurm_cpus }}
-{% if slurm_constraint %}#SBATCH --constraint={{ slurm_constraint }}{% endif %}
-#SBATCH --time={{ slurm_pred_time }}
-#SBATCH --account={{ slurm_account }}
-#SBATCH --array=0-{{ n_cfgs_minus1 }}%{{ max_conc }}
-#SBATCH --output={{ jobs_dir }}/job_logs/pred_%x-%A_%a.out
-#SBATCH --error={{ jobs_dir }}/job_logs/pred_%x-%A_%a.err
-#SBATCH --chdir={{ repo_root }}
+    ################
+    ### threshold = Threshold applied when turning prediction windows into selections.
+    ################
+    threshold={threshold}
 
-set -euo pipefail
+    ################
+    ### noise_in_anno = Include noise segments in exported annotations when true.
+    ################
+    noise_in_anno=false
+    """
+)
 
-export REPO_ROOT="{{ repo_root }}"
-if [[ -f "$REPO_ROOT/.env" ]]; then
-  set -a
-  source "$REPO_ROOT/.env"
-  set +a
-fi
 
-# Activate repo-local venv
-VENV_PY="$REPO_ROOT/.venv/bin/python"
-VENV_ACT="$REPO_ROOT/.venv/bin/activate"
-if [[ ! -x "$VENV_PY" ]]; then
-  echo "❌ Missing venv at $REPO_ROOT/.venv."
-  echo "   On a login node, run:"
-  echo "     cd $REPO_ROOT && python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt"
-  exit 1
-fi
-source "$VENV_ACT"
-PY="$VENV_PY"
+def candidate_run_roots(training_root: Path) -> list[Path]:
+    candidates: list[Path] = []
+    if (training_root / "models").is_dir():
+        candidates.append(training_root)
+    if (training_root / "runs" / "models").is_dir():
+        candidates.append(training_root / "runs")
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            deduped.append(resolved)
+    return deduped
 
-echo "Using python: $(which python)"
-python -c "import sys; print('sys.version:', sys.version)"
-python -c "import torch; print('torch', torch.__version__, 'CUDA', torch.cuda.is_available())"
 
-CFG=({% for c in cfgs %}"{{ c }}"{% if not loop.last %} {% endif %}{% endfor %})
-"$PY" PREDICTION/start_prediction.py "${CFG[$SLURM_ARRAY_TASK_ID]}"
-""")
+def choose_model_artifact(variant_dir: Path) -> Path:
+    models_dir = variant_dir / "models"
+    checkpoints_dir = variant_dir / "checkpoints"
+    preferred = models_dir / "ANIMAL-SPOT.pk"
+    if preferred.is_file():
+        return preferred.resolve()
 
-# ───────────────────── default roots on the HPC (from .env) ─────────────────
-# NOTE: TRAINING_ROOT in your .env points to .../TRAINING/runs
-DEFAULT_TRAINING_ROOT = Path(os.getenv("TRAINING_ROOT", REPO_ROOT / "TRAINING" / "runs")).resolve()
-# NOTE: TRAINING_ROOT in your .env points to .../TRAINING/runs
-DEFAULT_TRAINING_ROOT = Path(os.getenv("TRAINING_ROOT", REPO_ROOT / "TRAINING" / "runs")).resolve()
-DEFAULT_BENCHMARK_ROOT = Path(os.getenv("BENCHMARK_ROOT", REPO_ROOT / "BENCHMARK")).resolve()
-DEFAULT_SRC_DIR = Path(os.getenv("SRC_DIR", REPO_ROOT / "ANIMAL-SPOT")).resolve()
-DEFAULT_CORPUS_BASE = Path(os.getenv("BENCHMARK_CORPUS_BASE", os.getenv("DATA_ROOT", REPO_ROOT / "data"))).resolve()
+    sorted_pk = sorted(path.resolve() for path in models_dir.glob("*.pk") if path.is_file())
+    if sorted_pk:
+        return sorted_pk[0]
 
-def _candidate_run_roots(training_root: Path) -> list[Path]:
-    roots = []
-    if (training_root / "models").exists():
-        roots.append(training_root)
-    if (training_root / "runs" / "models").exists():
-        roots.append((training_root / "runs"))
-    seen, uniq = set(), []
-    for r in roots:
-        rp = r.resolve()
-        if rp not in seen:
-            uniq.append(rp); seen.add(rp)
-    return uniq
+    sorted_pt = sorted(
+        path.resolve()
+        for pattern in ("*.pt", "*.pth")
+        for path in models_dir.glob(pattern)
+        if path.is_file()
+    )
+    if sorted_pt:
+        return sorted_pt[0]
 
-def _discover_model_artifacts(training_root: Path) -> list[Path]:
-    artifacts: list[Path] = []
-    for root in _candidate_run_roots(training_root):
-        runs_models_root = root / "models"
-        if not runs_models_root.exists():
-            continue
-        for variant_dir in sorted(runs_models_root.iterdir()):
-            if not variant_dir.is_dir():
-                continue
-            models_dir = variant_dir / "models"
-            ckpt_dir = variant_dir / "checkpoints"
-            for pats in (("ANIMAL-SPOT.pk",), ("*.pk",), ("*.pt","*.pth")):
-                hits = []
-                for pat in pats:
-                    hits += list(models_dir.glob(pat))
-                if hits:
-                    artifacts.append(sorted(hits)[0].resolve())
-                    break
-            else:
-                hits = sorted(list(ckpt_dir.glob("*.pt")) + list(ckpt_dir.glob("*.pth")),
-                              key=lambda p: p.stat().st_mtime, reverse=True)
-                if hits:
-                    artifacts.append(hits[0].resolve())
-    return artifacts
+    checkpoint_candidates = sorted(
+        (
+            path.resolve()
+            for pattern in ("*.pt", "*.pth", "*.pk")
+            for path in checkpoints_dir.glob(pattern)
+            if path.is_file()
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if checkpoint_candidates:
+        return checkpoint_candidates[0]
 
-def _assert_no_quotes(s: str) -> str:
-    if '"' in s or "'" in s:
-        raise ValueError(
-            f"--predict-in contains quote characters: {s!r}\n"
-            "Pass the path without quotes (e.g. make PREDICT_IN=/abs/path)."
-        )
-    return s
+    raise FileNotFoundError(f"No model artifact found under {variant_dir}")
 
-def main(args: argparse.Namespace) -> None:
-    repo_root = REPO_ROOT
-    training_root = Path(args.training_root).resolve() if args.training_root else DEFAULT_TRAINING_ROOT
-    bench_root = Path(args.benchmark_root).resolve() if args.benchmark_root else DEFAULT_BENCHMARK_ROOT
 
-    # Determine prediction input:
-    #  - if --predict-in is given: use it (absolute or relative to repo)
-    #  - else: <corpus_base>/<corpus_root>/labelled_recordings (previous default)
-    if args.predict_in:
-        raw = _assert_no_quotes(args.predict_in)
-        pred_in_path = Path(raw)
-        predict_in = (pred_in_path if pred_in_path.is_absolute() else (repo_root / pred_in_path)).resolve()
+def discover_model_artifacts(training_root: Path) -> list[tuple[str, Path]]:
+    discovered: list[tuple[str, Path]] = []
+    for run_root in candidate_run_roots(training_root):
+        models_root = run_root / "models"
+        for variant_dir in sorted(path for path in models_root.iterdir() if path.is_dir()):
+            discovered.append((variant_dir.name, choose_model_artifact(variant_dir)))
+    if not discovered:
+        raise RuntimeError(f"No trained model variants found under {training_root}")
+    return discovered
+
+
+def resolve_predict_input(
+    *,
+    predict_in: str | None,
+    repo_root: Path,
+    benchmark_corpus_root: Path,
+) -> Path:
+    if predict_in:
+        resolved = resolve_repo_path(predict_in, repo_root)
     else:
-        corpus_base = Path(args.corpus_base).resolve() if args.corpus_base else DEFAULT_CORPUS_BASE
-        corpus_root = (corpus_base / args.corpus_root).resolve()
-        predict_in = corpus_root / "labelled_recordings"
+        resolved = (benchmark_corpus_root / "labelled_recordings").resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"Prediction input does not exist: {resolved}")
+    if resolved.is_file():
+        if resolved.suffix.lower() != ".wav":
+            raise ValueError(f"Prediction input file must be a .wav file: {resolved}")
+        return resolved
 
-    # Load variants and resolve source dir
-    variants = json.loads(Path(args.variants_json).read_text())
-    src_dir = Path(args.src_dir or DEFAULT_SRC_DIR).resolve()
+    wavs = sorted(path for path in resolved.iterdir() if path.is_file() and path.suffix.lower() == ".wav")
+    if not wavs:
+        raise RuntimeError(f"Prediction input directory contains no top-level .wav files: {resolved}")
 
-    # Create base folders
-    (bench_root / "cfg").mkdir(parents=True, exist_ok=True)
-    jobs_dir = bench_root / "jobs"
-    jobs_dir.mkdir(exist_ok=True)
-    (jobs_dir / "job_logs").mkdir(exist_ok=True)
-
-    print(f"🔎 training_root  = {training_root}")
-    print(f"🔎 prediction in  = {predict_in}")
-
-    model_files = _discover_model_artifacts(training_root)
-    if not model_files:
-        print("⚠️  No model artifacts found under:", training_root / "models")
-
-    pred_batches: list[Path] = []
-    for model_pk in model_files:
-        # variant directory is the parent of {models,checkpoints}
-        variant_dir = model_pk.parent.parent
-        model_name = variant_dir.name
-
-        pred_cfgs: list[Path] = []
-        for var in variants:
-            tag = f"len{int(var['seq_len'] * 1000):03d}_hop{int(var['hop'] * 1000):03d}_th{int(var['threshold'] * 100):02d}"
-            out_root = bench_root / "runs" / model_name / tag
-            cfg_dir = bench_root / "cfg" / model_name / tag
-            (out_root / "prediction").mkdir(parents=True, exist_ok=True)
-            (out_root / "evaluation").mkdir(parents=True, exist_ok=True)
-            cfg_dir.mkdir(parents=True, exist_ok=True)
-
-            pred_cfg_path = cfg_dir / "predict.cfg"
-            pred_cfg_path.write_text(PRED_TMPL.render(
-                src_dir=src_dir,
-                model_path=model_pk,
-                out_root=out_root,
-                seq_len=var['seq_len'],
-                hop=var['hop'],
-                threshold=var['threshold'],
-                predict_in=predict_in,
-            ))
-            pred_cfgs.append(pred_cfg_path)
-
-            # EVALUATION cfg (used later by eval batches)
-            eval_cfg_path = cfg_dir / "eval.cfg"
-            eval_cfg_path.write_text(EVAL_CFG_TMPL.render(
-                out_root=out_root, threshold=var['threshold']
-            ))
-
-        # ─── batch file per model (uses .venv) ───────────────────────────────
-        pred_batch_txt = PRED_BATCH_TMPL.render(
-            model=model_name,
-            n_cfgs_minus1=len(pred_cfgs) - 1,
-            max_conc=args.max_concurrent,
-            cfgs=[str(p) for p in pred_cfgs],
-            jobs_dir=jobs_dir,
-            repo_root=repo_root,
-            slurm_partition=os.getenv("SLURM_PARTITION", "kisski"),
-            slurm_nodes=int(os.getenv("SLURM_NODES", "1")),
-            slurm_gpus=os.getenv("SLURM_GPUS", "A100:2"),
-            slurm_cpus=int(os.getenv("SLURM_CPUS", "8")),
-            slurm_constraint=os.getenv("SLURM_CONSTRAINT", ""),
-            slurm_pred_time=os.getenv("SLURM_PRED_TIME", "010:00:00"),
-            slurm_account=os.getenv("SLURM_ACCOUNT", "kisski-alpaca-2"),
+    stems = [path.stem for path in wavs]
+    duplicates = sorted(stem for stem in set(stems) if stems.count(stem) > 1)
+    if duplicates:
+        raise ValueError(
+            "Prediction input must yield unique Path(filename).stem values. Duplicates: "
+            + ", ".join(duplicates)
         )
-        batch_path = jobs_dir / f"pred_{model_name}.batch"
-        batch_path.write_text(pred_batch_txt)
-        pred_batches.append(batch_path)
+    return resolved.resolve()
 
-    master = jobs_dir / "pred_models.batch"
-    master.write_text("#!/bin/bash\n" + "".join(f"sbatch {b}\n" for b in sorted(pred_batches)))
-    print(f"📝 wrote {master}  ({len(pred_batches)} arrays)")
 
+def load_variants(path: Path) -> list[dict[str, object]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError(f"{path} must contain a JSON array")
+    return validate_benchmark_variants(data)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--training-root", default=None, help="Path to TRAINING or TRAINING/runs root")
+    parser.add_argument("--benchmark-root", default=None, help="Path to BENCHMARK root")
+    parser.add_argument("--variants-json", default="tools/benchmark_variants.json")
+    parser.add_argument("--src-dir", default=None, help="Override ANIMAL-SPOT source directory")
+    parser.add_argument("--predict-in", default=None, help="Absolute or repo-relative path to input WAV directory")
+    parser.add_argument("--device", default=None, choices=["auto", "cpu", "cuda", "mps"])
+    args = parser.parse_args(argv)
+
+    config = load_pipeline_config(overrides={"DEVICE": args.device} if args.device else None)
+    training_root = resolve_repo_path(args.training_root, REPO_ROOT) if args.training_root else config.training_root
+    benchmark_root = resolve_repo_path(args.benchmark_root, REPO_ROOT) if args.benchmark_root else config.benchmark_root
+    src_dir = resolve_repo_path(args.src_dir, REPO_ROOT) if args.src_dir else config.src_dir
+    variants = load_variants(resolve_repo_path(args.variants_json, REPO_ROOT))
+    predict_in = resolve_predict_input(
+        predict_in=args.predict_in or None,
+        repo_root=REPO_ROOT,
+        benchmark_corpus_root=config.benchmark_corpus_root,
+    )
+
+    model_artifacts = discover_model_artifacts(training_root)
+    cfg_root = benchmark_root / "cfg"
+    cfg_root.mkdir(parents=True, exist_ok=True)
+
+    written_predict: list[Path] = []
+    written_eval: list[Path] = []
+    for model_name, model_path in model_artifacts:
+        print(f"{model_name}: {model_path}")
+        for variant in variants:
+            tag = str(variant["tag"])
+            run_root = benchmark_root / "runs" / model_name / tag
+            cfg_dir = cfg_root / model_name / tag
+            prediction_log_dir = run_root / "prediction" / "logs"
+            prediction_output_dir = run_root / "prediction" / "output"
+            evaluation_output_dir = run_root / "evaluation" / "annotations"
+            for path in (
+                prediction_log_dir,
+                prediction_output_dir,
+                evaluation_output_dir,
+            ):
+                path.mkdir(parents=True, exist_ok=True)
+
+            predict_cfg = PREDICT_TEMPLATE.format(
+                src_dir=src_dir.resolve(),
+                model_path=model_path.resolve(),
+                prediction_log_dir=prediction_log_dir.resolve(),
+                prediction_output_dir=prediction_output_dir.resolve(),
+                sequence_len=variant["seq_len"],
+                hop=variant["hop"],
+                threshold=variant["threshold"],
+                device=config.device,
+                predict_in=predict_in,
+            )
+            predict_cfg_path = cfg_dir / "predict.cfg"
+            atomic_write_text(predict_cfg_path, predict_cfg)
+            written_predict.append(predict_cfg_path)
+
+            eval_cfg = EVAL_TEMPLATE.format(
+                prediction_output_dir=prediction_output_dir.resolve(),
+                evaluation_output_dir=evaluation_output_dir.resolve(),
+                threshold=variant["threshold"],
+            )
+            eval_cfg_path = cfg_dir / "eval.cfg"
+            atomic_write_text(eval_cfg_path, eval_cfg)
+            written_eval.append(eval_cfg_path)
+
+    print(f"Generated {len(written_predict)} prediction config file(s).")
+    print(f"Generated {len(written_eval)} evaluation config file(s).")
+    return 0
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--training-root", help="Path to TRAINING or TRAINING/runs root")
-    ap.add_argument("--benchmark-root", help="Path to BENCHMARK root")
-    ap.add_argument("--corpus-root", help="Corpus folder name (used only when --predict-in is not given)")
-    ap.add_argument("--variants-json", required=True, help="JSON file with seq_len/hop/threshold triples")
-    ap.add_argument("--src-dir", help="Override ANIMAL-SPOT source directory")
-    ap.add_argument("--max-concurrent", type=int, default=10, help="Max simultaneous tasks in an array")
-    ap.add_argument("--corpus-base", help="Absolute base path for corpus (default from .env BENCHMARK_CORPUS_BASE)")
-    ap.add_argument("--predict-in", help="Absolute or repo-relative path to directory/file list to predict on")
-    args = ap.parse_args()
-    main(args)
+    raise SystemExit(main())

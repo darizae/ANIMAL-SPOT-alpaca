@@ -1,544 +1,307 @@
-# ANIMAL-SPOT-alpaca
+# Local Pipeline Guide
 
-This repo is a **single entry point** for the full Alpaca segmentation pipeline on the HPC:
+## Overview
 
-- You control everything via `make` targets.
-- Python scripts, Slurm arrays, and paths are wired up via `.env`.
-- Heavy work runs on **GPU nodes** (training, prediction, RF).
-- Evaluations and post-processing run on **CPU nodes**.
+`tools/pipeline.py` is the canonical interface for the repository. It runs every stage locally, writes task logs and task state, and skips validated unchanged stage tasks unless `--force` is supplied.
 
-If you ever get lost, from the repo root run:
+The Makefile is only a thin wrapper around the same CLI.
 
-```bash
-make
-````
+## Installation
 
-This shows all available `make` targets with one-line descriptions.
-
----
-
-## 🧱 Pipeline Overview (Targets Only)
-
-| Step | What happens                                                       | Where         | Make target(s)                                                       |
-| ---- | ------------------------------------------------------------------ | ------------- | -------------------------------------------------------------------- |
-| -2   | Upload raw corpora from your laptop to the cluster                 | local → HPC   | `make upload SRC=/abs/path/to/file_or_folder`                        |
-| -1   | Build **training** datasets for ANIMAL-SPOT                        | login (HPC)   | `make data-index CORPUS=…` → `make data-prepare` → `make data-count` |
-| 0    | Generate **training** configs & Slurm array                        | login         | `make training-configs`                                              |
-| 1    | Submit training jobs (GPU)                                         | login → Slurm | `make training-submit` **or** `make train`                           |
-| 2    | Generate **prediction & evaluation** configs + GPU batch files     | login         | `make benchmark-configs MAX_CONC=15` (opt. `PREDICT_IN=…`)           |
-| 3    | Submit prediction arrays (GPU)                                     | login → Slurm | `make gpu-predict`                                                   |
-| 4    | Generate **CPU evaluation** job arrays                             | login         | `make eval-batches MAX_CONC=20`                                      |
-| 5    | Submit evaluation arrays (writes `evaluation/index.json`)          | login → Slurm | `make eval-run`                                                      |
-| 6    | **RF post-processing** – feature extraction + Random-Forest filter | login → Slurm | `make rf-batches` → `make rf-run`                                    |
-| 7    | Extract WAV **cutouts** from EVALUATION or RF results              | login → Slurm | `make cutouts`                                                       |
-| 8    | Build & compare **metrics** (baseline vs RF)                       | login         | `make metrics`                                                       |
-| 9    | Housekeeping: cleanup, pruning logs/checkpoints                    | login         | `make clean-benchmark`, `make training-clean-*`                      |
-
----
-
-## 0. Setup on the HPC
-
-### 0.1. Clone the repo
-
-On the **cluster login node**:
+Linux and macOS:
 
 ```bash
-cd /projects/extern/kisski-alpaca-2/dir.project
-mkdir -p repos
-cd repos
-
-git clone https://github.com/darizae/ANIMAL-SPOT-alpaca.git
-cd ANIMAL-SPOT-alpaca
-```
-
-We assume the repo root is:
-
-```text
-/projects/extern/kisski-alpaca-2/dir.project/repos/ANIMAL-SPOT-alpaca
-```
-
-Adjust paths if your project lives somewhere else.
-
-### 0.2. Create and activate the Python 3.11 venv
-
-The Makefile **insists** on a repo-local venv at `.venv`. Create it once:
-
-```bash
-# from repo root
 python3.11 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
+cp .env.example .env
 ```
 
-You don’t need to keep the venv activated permanently — the Makefile will call it via the full path.
+Windows PowerShell:
 
-### 0.3. Configure `.env` (HPC runtime env)
-
-All `make` targets that touch the cluster environment load **`.env` in the repo root**.
-
-Minimal example (adapt paths to your project):
-
-```bash
-cat > .env << 'EOF'
-REPO_ROOT=/projects/extern/kisski-alpaca-2/dir.project/repos/ANIMAL-SPOT-alpaca
-
-# Where raw corpora live
-DATA_ROOT=$REPO_ROOT/data
-
-# Training data root (where dataset_* folders end up)
-TRAINING_DATA_ROOT=$DATA_ROOT
-
-# TRAINING & BENCHMARK roots
-TRAINING_ROOT=$REPO_ROOT/TRAINING
-BENCHMARK_ROOT=$REPO_ROOT/BENCHMARK
-
-# Benchmark corpus base (contains benchmark_corpus_v1)
-BENCHMARK_CORPUS_BASE=$DATA_ROOT
-
-EOF
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
+Copy-Item .env.example .env
 ```
 
-Then verify:
+`doctor` is the first command to run after installation.
 
-```bash
-make env-check    # should print "✔ .env loaded"
-make env-print    # prints REPO_ROOT, DATA_ROOT, TRAINING_ROOT, ...
-```
+The tracked example configs in `TRAINING/`, `PREDICTION/`, and `EVALUATION/`, plus the generated configs under `TRAINING/cfg/` and `BENCHMARK/cfg/`, keep inline explanatory comments for every setting. Read those config files directly when you need parameter-level guidance.
 
-If `env-check` fails, fix `.env` before going further.
+## Devices
 
-### 0.4. Optional: Git identity on the HPC
+Every stage supports `--device {auto,cpu,cuda,mps}` through the shared configuration layer.
 
-```bash
-git config --global user.name "Your Git User"
-git config --global user.email "your_git_user_email@stud.uni-goettingen.de"
-git config --global pull.rebase false
-```
+- `cpu` always uses CPU.
+- `cuda` requires `torch.cuda.is_available()`.
+- `mps` requires Apple Metal Performance Shaders.
+- `auto` prefers CUDA, then MPS, then CPU.
 
----
+CPU execution is supported end to end. It is usually much slower than CUDA or MPS training and prediction, but it remains the portable baseline.
 
-## 1. Getting Data Onto the Cluster
+## Data Placement
 
-### 1.1. Upload from your laptop → HPC
+Before building a corpus index, note that `data_preprocessing/build_alpaca_index.py` may rename a small set of known malformed filenames in-place so the index stays consistent.
 
-On **your laptop**, in a local clone of this repo, you can upload any file or folder to the cluster via:
-
-```bash
-make upload SRC=/absolute/path/to/file_or_folder
-```
-
-This uses `data_preprocessing/upload_datasets.sh`, which itself reads an optional `.env.upload` next to the Makefile.
-
-Create `.env.upload` on **your laptop** to avoid typing host each time:
-
-```bash
-cat > .env.upload << 'EOF'
-UPLOAD_USER=<your_cluster_username>
-UPLOAD_HOST=glogin-gpu.hpc.gwdg.de
-UPLOAD_PATH=/projects/extern/kisski-alpaca-2/dir.project/repos/ANIMAL-SPOT-alpaca/data
-EOF
-```
-
-Then e.g.:
-
-```bash
-make upload SRC="/Volumes/Seagate/2025/388_m32_20250213.zip"
-```
-
-The script handles rsync and puts the data under `$UPLOAD_PATH` on the cluster.
-
----
-
-## 2. Prepare Training and Benchmark Corpora
-
-All of this runs on the **HPC login node, from the repo root**.
-
-### 2.1. Build corpus indices
-
-For each corpus (training + benchmark), build `corpus_index.json`:
-
-```bash
-# training corpus
-make data-index CORPUS=training_corpus_v1
-
-# benchmark corpus
-make data-index CORPUS=benchmark_corpus_v1
-```
-
-The Makefile will:
-
-* Load `.env`
-* Use the venv Python to run `data_preprocessing/build_alpaca_index.py`
-* Write `corpus_index.json` into `$DATA_ROOT/<CORPUS>/`
-
-### 2.2. Build dataset_* folders (training)
-
-Build dataset variants (`dataset_*`) for the **training** corpus:
-
-```bash
-make data-prepare CORPUS=training_corpus_v1
-```
-
-If `corpus_index.json` is missing, `data-prepare` will automatically create it first.
-
-Under the hood this calls `data_preprocessing/prepare_dataset.py` with paths from `.env`.
-
-### 2.3. Sanity counts
-
-Check that all splits and tables look consistent:
-
-```bash
-make data-count
-```
-
-This reads your dataset variants (from `$TRAINING_DATA_ROOT`) and prints counts per split.
-
-The `data/` layout should now look roughly like:
+Expected local layout:
 
 ```text
-$DATA_ROOT
+data/
   training_corpus_v1/
-    corpus_index.json
-    dataset_<variant>/
-      train.csv
-      val.csv
-      test.csv
-      ...
-  benchmark_corpus_v1/
-    corpus_index.json
+    raw_recordings/            # optional
     labelled_recordings/
-    ...
+      <raw-name>.wav_<clip-start>_<clip-end>.wav
+    segmented/
+      <clip-name>.wav_<hum-start>_<hum-end>Q<quality>.wav
+  benchmark_corpus_v1/
+    raw_recordings/            # optional
+    labelled_recordings/
+    segmented/
 ```
 
----
+The default `.env.example` resolves:
 
-## 3. Training (GPU)
+```dotenv
+DATA_ROOT=data
+TRAINING_CORPUS=training_corpus_v1
+BENCHMARK_CORPUS=benchmark_corpus_v1
+TRAINING_DATA_ROOT=data/training_corpus_v1
+TRAINING_ROOT=TRAINING/runs
+BENCHMARK_ROOT=BENCHMARK
+SRC_DIR=ANIMAL-SPOT
+RF_MODEL=RANDOM_FOREST/models/rf_actually_with_logits_neg1.pkl
+DEVICE=auto
+JOBS=1
+NUM_WORKERS=0
+RF_THRESHOLD=0.40
+RF_NFFT=2048
+RF_HOP=1024
+RF_NMFCC=13
+INCLUDE_DELTAS=1
+```
 
-### 3.1. Generate training configs and jobs
+`TRAINING_DATA_ROOT` must resolve to the training corpus directory that will contain `dataset_*`.
 
-From the repo root:
+## Commands
+
+CLI commands:
 
 ```bash
-make training-configs
+python tools/pipeline.py doctor
+python tools/pipeline.py config
+python tools/pipeline.py data-index --corpus training_corpus_v1
+python tools/pipeline.py data-prepare --corpus training_corpus_v1
+python tools/pipeline.py data-count
+python tools/pipeline.py training-configs
+python tools/pipeline.py training-run
+python tools/pipeline.py train
+python tools/pipeline.py benchmark-configs
+python tools/pipeline.py prediction-run
+python tools/pipeline.py evaluation-run
+python tools/pipeline.py rf-configs
+python tools/pipeline.py rf-run
+python tools/pipeline.py cutouts --stage cnn
+python tools/pipeline.py cutouts --stage rf --concat
+python tools/pipeline.py metrics
+python tools/pipeline.py status
+python tools/pipeline.py all
 ```
 
-This reads:
+Matching Make targets:
 
-* `tools/train_variants.json` (which models to train on which datasets)
-* Paths from `.env` (`TRAINING_ROOT`, `TRAINING_DATA_ROOT`, etc.)
+```bash
+make doctor
+make env-print
+make data-index CORPUS=training_corpus_v1
+make data-prepare CORPUS=training_corpus_v1
+make data-count
+make training-configs
+make training-run
+make train
+make benchmark-configs
+make prediction-run
+make eval-run
+make rf-configs
+make rf-run
+make cutouts STAGE=cnn
+make cutouts STAGE=rf CONCAT=1
+make metrics
+make status
+make pipeline
+```
 
-and generates:
+Useful overrides:
+
+```bash
+python tools/pipeline.py all --device cpu --jobs 1
+python tools/pipeline.py all --force
+python tools/pipeline.py all --with-cutouts
+make cutouts STAGE=cnn CONCAT=1
+python tools/pipeline.py cutouts --stage cnn --concat --concat-gap-ms 250
+python tools/pipeline.py benchmark-configs --predict-in /absolute/path/to/wavs
+python tools/pipeline.py training-run --resume-training
+```
+
+## End-To-End Flow
+
+`python tools/pipeline.py all` runs:
+
+1. `doctor`
+2. training corpus indexing if needed
+3. training dataset preparation if needed
+4. training config generation
+5. local training tasks
+6. benchmark corpus indexing if needed
+7. benchmark config generation
+8. local prediction tasks
+9. local evaluation tasks and prediction indexing
+10. RF config generation and RF filtering tasks
+11. metrics
+
+`all` skips validated unchanged task-based stages by default. `--force` reruns them.
+
+Cutouts are optional because they can consume substantial disk space. `python tools/pipeline.py cutouts --stage cnn` exports cutouts from the model inference selections before RF filtering, `python tools/pipeline.py cutouts --stage rf` exports post-RF cutouts, and `python tools/pipeline.py all --with-cutouts` runs both cutout stages after metrics.
+
+`--concat` adds a concatenated bundle under `<stage>/cutouts/exports/`. That bundle contains:
+
+- `cutouts_concatenated.wav`
+- `cutouts_concatenated.json`
+- `cutouts_concatenated.raven.tsv`
+
+The JSON sidecar maps each concatenated segment back to its source tape and original time bounds. The Raven TSV uses the concatenated timeline so you can inspect or annotate the stitched export directly. `--concat-gap-ms` controls the silence inserted between consecutive segments.
+
+## Task Logs And State
+
+Training task artifacts:
 
 ```text
 TRAINING/
-  cfg/<variant>/alpaca_server.cfg
-  jobs/train_models.sbatch
-  runs/...
+  pipeline_logs/
+  pipeline_state/
 ```
 
-### 3.2. Submit the training Slurm array
-
-You have two options:
-
-```bash
-# 1) explicit
-make training-submit
-
-# 2) one-shot: configs + submit
-make train
-```
-
-To watch the queue:
-
-```bash
-make watch      # wraps: watch -n 1 'squeue -u $USER'
-```
-
-To see the newest logs:
-
-```bash
-make status     # lists last 20 job logs under $TRAINING_ROOT/job_logs
-```
-
-Model runs and logs live under:
-
-```text
-$TRAINING_ROOT
-  models/<variant>/
-    checkpoints/
-    logs/
-    summaries/
-  job_logs/
-  cache/
-```
-
----
-
-## 4. Benchmarking: Prediction + Evaluation
-
-### 4.1. Generate prediction & evaluation configs
-
-From repo root:
-
-```bash
-# Default: use benchmark_corpus_v1, limit concurrency to 15
-make benchmark-configs MAX_CONC=15
-```
-
-Optional: send predictions somewhere else (e.g., use training recordings as input). You can point `PREDICT_IN` to either a repo-relative or an absolute path:
-
-```bash
-make benchmark-configs MAX_CONC=15 \
-  PREDICT_IN=data/training_corpus_v1/raw_recordings
-
-# or (absolute)
-# make benchmark-configs MAX_CONC=15 \
-#   PREDICT_IN=/projects/extern/kisski-alpaca-2/dir.project/repos/ANIMAL-SPOT-alpaca/data/training_corpus_v1/raw_recordings
-```
-
-This will create, under `$BENCHMARK_ROOT`:
+Benchmark task artifacts:
 
 ```text
 BENCHMARK/
-  cfg/<model>/<variant>/
-    predict.cfg
-    eval.cfg
-  jobs/
-    pred_<model>.batch
-    pred_models.batch   # master launcher
+  pipeline_logs/
+    prediction/
+    evaluation/
+    rf/
+    cutouts/
+  pipeline_state/
+    prediction/
+    evaluation/
+    rf/
+    cutouts/
 ```
 
-Each combination (model × variant) has separate predict/eval configs and run dirs.
+Each task state JSON records:
 
-### 4.2. Run GPU predictions
+- stage
+- task ID
+- config path
+- config SHA-256
+- executed command
+- start and finish timestamps
+- return code
+- log path
+- expected outputs
 
-```bash
-make gpu-predict
-```
+`python tools/pipeline.py status` summarizes local task state and reports failed or stale tasks.
 
-This launches the preconfigured Slurm arrays from `BENCHMARK/jobs/pred_models.batch`.
-
-You can use `make watch` to monitor the queue.
-
-### 4.3. Build CPU evaluation batches
-
-```bash
-make eval-batches MAX_CONC=20
-```
-
-This generates evaluation job arrays (one per model) under:
+## Output Layout
 
 ```text
-BENCHMARK/jobs/eval_<model>.batch
-BENCHMARK/jobs/eval_models.batch   # master launcher
+ANIMAL-SPOT-alpaca/
+  .env.example
+  Makefile
+  requirements.txt
+  requirements-dev.txt
+  data/
+    training_corpus_v1/
+      corpus_index.json
+      dataset_<strategy>/
+        train.csv
+        val.csv
+        test.csv
+        variant_index.json
+        selection_tables/
+    benchmark_corpus_v1/
+      corpus_index.json
+      labelled_recordings/
+      segmented/
+  TRAINING/
+    cfg/
+      <model-variant>/alpaca_server.cfg
+    runs/
+      models/
+        <model-variant>/
+          models/ANIMAL-SPOT.pk
+          checkpoints/
+          logs/
+          summaries/
+      cache/
+    pipeline_logs/
+    pipeline_state/
+  BENCHMARK/
+    cfg/
+      <model-variant>/<benchmark-variant>/
+        predict.cfg
+        eval.cfg
+        rf.cfg
+    runs/
+      <model-variant>/<benchmark-variant>/
+        prediction/
+          logs/
+          output/
+        evaluation/
+          annotations/
+          index.json
+          cutouts/
+            exports/
+        postrf/
+          annotations/
+          features_py/
+          index.json
+          cutouts/
+            exports/
+    pipeline_logs/
+    pipeline_state/
+    metrics.csv
+    metrics_per_tape.csv
 ```
 
-### 4.4. Run evaluations (CPU)
-
-```bash
-make eval-run
-```
-
-Each evaluation task will:
-
-1. Run the evaluation script for a given config.
-2. Build an index of predictions for that run.
-3. Write `evaluation/index.json` in each run directory.
-
----
-
-## 5. RF Post-Processing (Random Forest)
-
-The RF layer filters CNN selections using automatically extracted audio features plus (optionally) the CNN logits.
-
-### 5.1. Build RF configs + Slurm batch
-
-```bash
-make rf-batches
-```
-
-This:
-
-* Auto-discovers **completed benchmark runs** under `$BENCHMARK_ROOT/runs`
-* Writes `rf.cfg` files alongside the corresponding `eval.cfg`
-* Generates a master submission script:
-
-```text
-BENCHMARK/jobs/rf_runs.batch
-```
-
-The details of RF model loading, audio roots, and features are encoded in the generated `rf.cfg` and the Python tools; you don’t need to pass extra arguments here.
-
-### 5.2. Run RF inference
-
-```bash
-make rf-run
-```
-
-This submits the RF runs (CPU by default) via `BENCHMARK/jobs/rf_runs.batch`.
-
-For each `BENCHMARK/runs/<model>/<variant>/`, RF writes:
-
-```text
-postrf/
-  annotations/
-    <tape>_predict_output.log.annotation.result.txt
-  features_py/
-    <table>.features_all.csv
-  index.json   # same schema as evaluation/index.json (+ RF metadata)
-```
-
----
-
-## 6. Extract WAV Cutouts
-
-Once you have evaluation or RF results, you can extract short audio cutouts for manual inspection.
-
-```bash
-# Default: use RF outputs (postrf)
-make cutouts
-```
-
-This:
-
-* Reads indices from `postrf/index.json`
-* Builds jobs to extract WAV cutouts
-* Submits them automatically
-
-To extract cutouts from **pre-RF evaluation** instead, set the stage:
-
-```bash
-make cutouts STAGE=evaluation
-```
-
-You can also limit Slurm concurrency:
-
-```bash
-make cutouts MAX_CONC=20      # (default is 20)
-```
-
----
-
-## 7. Metrics & Analysis
-
-### 7.1. Build metrics CSVs (baseline & RF)
-
-```bash
-make metrics
-```
-
-This compares:
-
-* **Baseline CNN** predictions (`evaluation/index.json`)
-* **CNN → RF** predictions (`postrf/index.json`, where available)
-
-And produces:
-
-```text
-BENCHMARK/metrics.csv             # aggregate metrics (per model × variant)
-BENCHMARK/metrics_per_tape.csv    # detailed per-tape metrics
-```
-
-Both layers are included in one CSV, tagged by a `layer` column.
-
-### 7.2. Explore metrics in a notebook
-
-On a machine where you can run Jupyter:
-
-```bash
-jupyter lab data_postprocessing/metrics_analysis.ipynb
-```
-
-Point the notebook at the generated CSVs under `BENCHMARK/`.
-
----
-
-## 8. Cleanup & Maintenance
-
-All cleanup happens via `make` — **never manually `rm -rf` random directories** unless you really know what you’re doing.
-
-You can simulate cleanup first by setting `DRYRUN=1`:
-
-```bash
-make training-clean-all DRYRUN=1
-```
-
-### 8.1. Benchmark cleanup
-
-To wipe **all** benchmark configs, jobs, and runs:
-
-```bash
-make clean-benchmark
-```
-
-This deletes:
-
-```text
-$BENCHMARK_ROOT/cfg
-$BENCHMARK_ROOT/jobs
-$BENCHMARK_ROOT/runs
-```
-
-Use with care.
-
-### 8.2. Training cleanup helpers
-
-From the repo root:
-
-```bash
-# Delete logs under TRAINING/runs/models/*/logs
-make training-clean-logs
-
-# Trim job logs to newest KEEP_JOBLOGS (default 100)
-make training-clean-joblogs KEEP_JOBLOGS=50
-
-# Remove TensorBoard summaries (only if TB_WIPE=1, default 1)
-make training-clean-summaries TB_WIPE=1
-
-# Keep only newest KEEP_CHECKPOINTS per run (default 1)
-make training-clean-checkpoints KEEP_CHECKPOINTS=3
-
-# Delete spectrogram cache
-make training-clean-cache
-
-# Remove __pycache__ and *.pyc
-make training-clean-pyc
-
-# Remove empty dirs under TRAINING/runs/models
-make training-clean-empty
-
-# Run all of the above (plus cache & pyc), with DRYRUN support
-make training-clean-all DRYRUN=0
-```
-
----
-
-## 9. Pre-Run Checklist (TL;DR)
-
-Before you start a big run, confirm:
-
-* ✅ `.env` exists and `make env-check` passes
-* ✅ `make env-print` shows the expected paths
-* ✅ `DATA_ROOT` contains your corpora (`training_corpus_v1`, `benchmark_corpus_v1`)
-* ✅ `make data-index` and `make data-prepare` have run for the training corpus
-* ✅ `make data-count` shows reasonable counts
-* ✅ Old benchmark runs are cleaned if you want a fresh slate:
-
-  ```bash
-  make clean-benchmark
-  ```
-
-Once all that holds, the **happy path** is:
-
-```bash
-make training-configs
-make training-submit          # or: make train
-make benchmark-configs MAX_CONC=15
-make gpu-predict
-make eval-batches MAX_CONC=20
-make eval-run
-make rf-batches
-make rf-run
-make cutouts                  # optional, for inspection
-make metrics
-```
+Generated configs, runs, logs, state, metrics, cutouts, and data outputs are gitignored.
+
+## Make Migration Map
+
+| Previous command | Local replacement |
+| --- | --- |
+| `make training-configs` | unchanged; now generates configs only |
+| `make training-submit` | `make training-run` |
+| `make train` | unchanged; now generates and runs locally |
+| `make benchmark-configs` | unchanged; now generates configs only |
+| `make gpu-predict` | `make prediction-run DEVICE=auto` |
+| `make eval-batches` | removed |
+| `make eval-run` | unchanged; now evaluates and indexes locally |
+| `make rf-batches` | `make rf-configs` |
+| `make rf-filter` or documented `make rf-run` | `make rf-run` |
+| `make cutouts` | unchanged; now executes locally |
+| `make metrics` | unchanged; now calls the implemented metrics tool |
+| `make watch` | `make status` |
+| `make upload ...` | copy or move data directly into local `DATA_ROOT` |
+
+## Maintainer Appendix
+
+- `tools/pipeline.py` is the orchestration entrypoint.
+- `tools/pipeline_config.py` owns repo-root discovery, `.env` parsing, configuration precedence, and device resolution.
+- `tools/training_factory.py`, `tools/benchmark_factory.py`, and `tools/rf_factory.py` generate scientific configs only.
+- `tools/evaluate_benchmark.py` computes event-level CNN and RF metrics with one-to-one IoU matching.
+- The bundled RF model is a trusted local artifact serialized with scikit-learn `1.6.1`.

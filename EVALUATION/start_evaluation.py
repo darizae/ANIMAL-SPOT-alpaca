@@ -16,6 +16,7 @@ import ast
 import sys
 import logging
 import platform
+from pathlib import Path
 
 from collections import OrderedDict
 
@@ -49,6 +50,8 @@ class setup_evaluator(object):
                                           "Low Freq (Hz)", "High Freq (Hz)", "Sound type", "Comments", "CNN logit (mean)"]
     def init_logger(self):
         self.logger = logging.getLogger('training animal-spot')
+        self.logger.handlers.clear()
+        self.logger.propagate = False
         stream_handler = logging.StreamHandler()
         if self.log_level.lower() == self.loglevels[0]:
             self.logger.setLevel(logging.DEBUG)
@@ -70,11 +73,12 @@ class setup_evaluator(object):
         self.logger.addHandler(stream_handler)
     
     def read_config(self):
-        config_file = open(self.config_path, 'r')
-        for element in config_file:
-            if element[0] != "#" and element[0] != " " and element[0] != "" and element[0] != "\n":
-                key = element.strip().split("=")[0]
-                value = element.strip().split("=")[1]
+        with open(self.config_path, 'r') as config_file:
+            for element in config_file:
+                stripped = element.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, value = stripped.split("=", 1)
                 if value == "true":
                     self.config_data[key] = ""
                 elif value == "false":
@@ -85,36 +89,35 @@ class setup_evaluator(object):
                 
     def read_prediction_file(self, path_prediction_file):
         time_prob = []
-        prediction_file = open(path_prediction_file, "r")
-        for line in prediction_file:
-            print(line)
-            if line.find("pred=") != -1 and line.find("prob=") != -1:
-                if len(self.classes_idx_label) <= 2:
-                    if line.strip().find("|INFO|") != -1:
-                        self.logger.debug(line.strip().split("|INFO|")[1])
-                        time_prob.append((line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|INFO|")[1].split("prob=")[1].strip(), None))
-                        self.duration = line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
+        with open(path_prediction_file, "r") as prediction_file:
+            for line in prediction_file:
+                if line.find("pred=") != -1 and line.find("prob=") != -1:
+                    if len(self.classes_idx_label) <= 2:
+                        if line.strip().find("|INFO|") != -1:
+                            self.logger.debug(line.strip().split("|INFO|")[1])
+                            time_prob.append((line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|INFO|")[1].split("prob=")[1].strip(), None))
+                            self.duration = line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
+                        else:
+                            self.logger.debug(line.strip().split("|I|")[1])
+                            time_prob.append((line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|I|")[1].split("prob=")[1].strip(), None))
+                            self.duration = line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
                     else:
-                        self.logger.debug(line.strip().split("|I|")[1])
-                        time_prob.append((line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|I|")[1].split("prob=")[1].strip(), None))
-                        self.duration = line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
-                else:
-                    if line.strip().find("|INFO|") != -1:
-                        self.logger.debug(line.strip().split("|INFO|")[1])
-                        time_prob.append((line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|INFO|")[1].split("prob=")[1].strip(), line.strip().split("|INFO|")[1].split("pred_class=")[1].strip().split(",")[0].strip().split("-")[1].strip()))
-                        self.duration = line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
-                    else:
-                        self.logger.debug(line.strip().split("|I|")[1])
-                        time_prob.append((line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|I|")[1].split("prob=")[1].strip(), line.strip().split("|I|")[1].split("pred_class=")[1].strip().split(",")[0].strip().split("-")[1].strip()))
-                        self.duration = line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
-            elif line.find("prediction length") != -1 and line.find("hop length") != -1:
-                self.sequence_len = line.split(",")[0].split(" ")[-1].split("[")[0]
-                self.hop = line.split(",")[1].split(" ")[-1].split("[")[0]
-            elif line.find("class distribution") != -1:
-                self.classes_label_idx = ast.literal_eval(line.split("class distribution:")[-1].strip())
-                self.classes_idx_label = dict(zip(self.classes_label_idx.values(), self.classes_label_idx.keys()))
-            elif line.find("dataOpts") != -1:
-                self.data_opts = ast.literal_eval(line.split("dataOpts:")[-1].strip())
+                        if line.strip().find("|INFO|") != -1:
+                            self.logger.debug(line.strip().split("|INFO|")[1])
+                            time_prob.append((line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|INFO|")[1].split("prob=")[1].strip(), line.strip().split("|INFO|")[1].split("pred_class=")[1].strip().split(",")[0].strip().split("-")[1].strip()))
+                            self.duration = line.strip().split("|INFO|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
+                        else:
+                            self.logger.debug(line.strip().split("|I|")[1])
+                            time_prob.append((line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1], line.strip().split("|I|")[1].split("prob=")[1].strip(), line.strip().split("|I|")[1].split("pred_class=")[1].strip().split(",")[0].strip().split("-")[1].strip()))
+                            self.duration = line.strip().split("|I|")[1].split(",")[0].strip().split("time=")[1].split("-")[1]
+                elif line.find("prediction length") != -1 and line.find("hop length") != -1:
+                    self.sequence_len = line.split(",")[0].split(" ")[-1].split("[")[0]
+                    self.hop = line.split(",")[1].split(" ")[-1].split("[")[0]
+                elif line.find("class distribution") != -1:
+                    self.classes_label_idx = ast.literal_eval(line.split("class distribution:")[-1].strip())
+                    self.classes_idx_label = dict(zip(self.classes_label_idx.values(), self.classes_label_idx.keys()))
+                elif line.find("dataOpts") != -1:
+                    self.data_opts = ast.literal_eval(line.split("dataOpts:")[-1].strip())
         self.logger.info("duration of tape="+self.duration)
         self.logger.info("prediction file has been processed successfully")
         return time_prob
@@ -341,8 +344,11 @@ class setup_evaluator(object):
                 iterator += 1
 
     def list_all_files_in_dir(self, path):
-        onlyfiles = [f for f in os.listdir(path) if os.path.isfile(os.path.join(path, f))]
-        return onlyfiles
+        path_obj = Path(path)
+        return sorted(
+            file_path.name for file_path in path_obj.iterdir()
+            if file_path.is_file()
+        )
 
     def _parse_time_prob_frames(self, time_prob: List[Tuple[str, str, str | None]]):
         """
@@ -388,38 +394,35 @@ class setup_evaluator(object):
         return out
 
     def process(self):
-        path = self.config_data.get("prediction_dir")
-        prediction_files = self.list_all_files_in_dir(path)
+        path = Path(self.config_data.get("prediction_dir"))
+        prediction_files = [
+            pred_file for pred_file in self.list_all_files_in_dir(path)
+            if pred_file.find("_predict_output") != -1
+        ]
+        if not prediction_files:
+            raise FileNotFoundError(f"No prediction logs found in {path}")
         for pred_file in prediction_files:
-            if pred_file.find("_predict_output") != -1:
-                time_prob = self.read_prediction_file(path + "/" + pred_file)
-                labeled_data, duration = self.get_all_network_prediction_data(
-                    time_prob, self.config_data.get("threshold")
+            time_prob = self.read_prediction_file(str(path / pred_file))
+            labeled_data, duration = self.get_all_network_prediction_data(
+                time_prob, self.config_data.get("threshold")
+            )
+
+            frames = self._parse_time_prob_frames(time_prob)
+            scored = self._aggregate_cnn_score_for_selections(labeled_data, frames)
+
+            threshold_depended_annotation_data_overlapped = []
+            for sel in scored:
+                threshold_depended_annotation_data_overlapped.append(
+                    (self.classes_idx_label.get(int(sel["label"])),
+                     -1,
+                     sel["start"],
+                     sel["end"],
+                     sel["cnn_logit_mean"],
+                     False)
                 )
-
-                # frame list with start,end,prob,logit
-                frames = self._parse_time_prob_frames(time_prob)
-
-                # compute per-selection cnn_logit_mean
-                scored = self._aggregate_cnn_score_for_selections(labeled_data, frames)
-
-                # convert to writer format, including the score
-                threshold_depended_annotation_data_overlapped = []
-                for sel in scored:
-                    # (label_name, __, start, end, cnn_logit_mean, __)
-                    threshold_depended_annotation_data_overlapped.append(
-                        (self.classes_idx_label.get(int(sel["label"])),
-                         -1,
-                         sel["start"],
-                         sel["end"],
-                         sel["cnn_logit_mean"],
-                         False)
-                    )
-                if platform.system() == "Windows":
-                    self.write_annotation_file(self.config_data["output_dir"] + "\\" + pred_file + ".annotation.result.txt", threshold_depended_annotation_data_overlapped)
-                else:
-                    self.write_annotation_file(self.config_data["output_dir"] + "/" + pred_file + ".annotation.result.txt", threshold_depended_annotation_data_overlapped)
-                self.logger.info("annotation file=" + str() + " has been successfully created!")
+            annotation_path = Path(self.config_data["output_dir"]) / f"{pred_file}.annotation.result.txt"
+            self.write_annotation_file(str(annotation_path), threshold_depended_annotation_data_overlapped)
+            self.logger.info("annotation file=" + str(annotation_path) + " has been successfully created!")
 
 if __name__ == '__main__':
     if len(sys.argv) == 2:

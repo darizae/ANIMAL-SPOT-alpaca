@@ -1,212 +1,365 @@
 #!/usr/bin/env python3
-"""
-Generate one ANIMAL-SPOT cfg + one Slurm array script per training variant.
-
-Outputs:
-  TRAINING/cfg/<variant>/alpaca_server.cfg
-  TRAINING/jobs/train_models.sbatch
-"""
 from __future__ import annotations
 
 import argparse
 import json
-import os
+import shutil
+import sys
 import textwrap
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-def load_dotenv_from_repo() -> Path:
-    repo_root = Path(__file__).resolve().parents[1]
-    env_path = repo_root / ".env"
-    if env_path.exists():
-        for ln in env_path.read_text().splitlines():
-            ln = ln.strip()
-            if not ln or ln.startswith("#") or "=" not in ln:
-                continue
-            k, v = ln.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
-    return repo_root
+from tools.pipeline_config import atomic_write_text, load_pipeline_config
 
 
-REPO_ROOT = load_dotenv_from_repo()
+TEMPLATE_CFG = textwrap.dedent(
+    """\
+    ######################################################################
+    # ANIMAL-SPOT TRAINING CONFIG FILE
+    # Generated locally by tools/training_factory.py.
+    # Inline comments explain every setting so this file can be inspected,
+    # copied, and adjusted directly when needed.
+    ######################################################################
 
-TEMPLATE_CFG = textwrap.dedent("""\
-src_dir={src_dir}
-debug=true
-data_dir={data_dir}
-cache_dir={runs_root}/cache
-model_dir={run_dir}/models
-checkpoint_dir={run_dir}/checkpoints
-log_dir={run_dir}/logs
-summary_dir={run_dir}/summaries
-noise_dir=None
-start_from_scratch=true
-max_train_epochs=40
-jit_save=false
-epochs_per_eval=2
-batch_size=16
-num_workers=0
-no_cuda=false
-lr=1e-5
-beta1=0.5
-lr_patience_epochs=8
-lr_decay_factor=0.5
-early_stopping_patience_epochs=10
-filter_broken_audio=false
-sequence_len={sequence_len}
-freq_compression=linear
-n_freq_bins=128
-n_fft={n_fft}
-hop_length={hop_length}
-sr=48000
-augmentation=true
-resnet=18
-conv_kernel_size=7
-num_classes=2
-max_pool=2
-min_max_norm=true
-fmin=0
-fmax=4000
-""")
+    ################
+    ### src_dir = Directory containing the ANIMAL-SPOT source tree.
+    ################
+    src_dir={src_dir}
 
-SBATCH_HEADER = """\
-#!/bin/bash
-#SBATCH --job-name=animalspot_train
-#SBATCH --partition={partition}
-#SBATCH --nodes={nodes}
-#SBATCH --ntasks-per-node=2
-#SBATCH --gpus-per-node={gpus}
-#SBATCH --cpus-per-task={cpus}
-#SBATCH --time={time}
-#SBATCH --account={account}
-#SBATCH --output={runs_root}/job_logs/%x-%A_%a.out
-#SBATCH --error={runs_root}/job_logs/%x-%A_%a.err
-#SBATCH -a 0-{max_idx}%{concurrency}
-#SBATCH --chdir={repo_root}
+    ################
+    ### debug = Enable detailed debug logging for the training run.
+    ################
+    debug=true
 
-set -euo pipefail
+    ################
+    ### data_dir = Directory containing the prepared dataset and split CSVs.
+    ################
+    data_dir={data_dir}
 
-export REPO_ROOT="{repo_root}"
+    ################
+    ### cache_dir = Directory for cached spectrograms. Useful for repeated runs.
+    ################
+    cache_dir={cache_dir}
 
-if [[ -f "$REPO_ROOT/.env" ]]; then
-  set -a
-  source "$REPO_ROOT/.env"
-  set +a
-fi
+    ################
+    ### model_dir = Directory where the final trained model is written.
+    ################
+    model_dir={model_dir}
 
-VENV_PY="$REPO_ROOT/.venv/bin/python"
-VENV_ACT="$REPO_ROOT/.venv/bin/activate"
-if [[ ! -x "$VENV_PY" ]]; then
-  echo "❌ Missing venv at $REPO_ROOT/.venv."
-  echo "   On a login node, run:"
-  echo "     cd $REPO_ROOT && python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt"
-  exit 1
-fi
-source "$VENV_ACT"
-PY="$VENV_PY"
+    ################
+    ### checkpoint_dir = Directory for intermediate training checkpoints.
+    ################
+    checkpoint_dir={checkpoint_dir}
 
-echo "Using python: $(which python)"
-python -c "import sys; print('sys.version:', sys.version)"
-python -c "import torch, torchvision; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), '| tv', torchvision.__version__)"
+    ################
+    ### log_dir = Directory for training logs.
+    ################
+    log_dir={log_dir}
 
-CONFIGS=({config_paths})
-"$PY" "{repo_root}/TRAINING/start_training.py" "${{CONFIGS[$SLURM_ARRAY_TASK_ID]}}"
-"""
+    ################
+    ### summary_dir = Directory for TensorBoard summaries and figures.
+    ################
+    summary_dir={summary_dir}
+
+    ################
+    ### noise_dir = Optional directory with noise WAVs for augmentation.
+    ### Keep this as None to disable an external noise directory.
+    ################
+    noise_dir=None
+
+    ################
+    ### start_from_scratch = Start a fresh run instead of restoring from a checkpoint.
+    ################
+    start_from_scratch=true
+
+    ################
+    ### max_train_epochs = Maximum number of training epochs.
+    ################
+    max_train_epochs={max_train_epochs}
+
+    ################
+    ### jit_save = Save the final model with torch.jit when true, torch.save otherwise.
+    ################
+    jit_save=false
+
+    ################
+    ### epochs_per_eval = Evaluate the validation split after this many epochs.
+    ################
+    epochs_per_eval={epochs_per_eval}
+
+    ################
+    ### batch_size = Number of training examples processed per optimizer step.
+    ################
+    batch_size={batch_size}
+
+    ################
+    ### num_workers = DataLoader worker processes used for loading training data.
+    ################
+    num_workers={num_workers}
+
+    ################
+    ### device = Requested execution device. auto prefers CUDA, then MPS, then CPU.
+    ################
+    device={device}
+
+    ################
+    ### lr = Initial learning rate.
+    ################
+    lr={lr}
+
+    ################
+    ### beta1 = Adam beta1 coefficient.
+    ################
+    beta1={beta1}
+
+    ################
+    ### lr_patience_epochs = Reduce the learning rate after this many stagnant epochs.
+    ################
+    lr_patience_epochs={lr_patience_epochs}
+
+    ################
+    ### lr_decay_factor = Multiplicative factor applied when the scheduler reduces LR.
+    ################
+    lr_decay_factor={lr_decay_factor}
+
+    ################
+    ### early_stopping_patience_epochs = Stop after this many stagnant epochs.
+    ################
+    early_stopping_patience_epochs={early_stopping_patience_epochs}
+
+    ################
+    ### filter_broken_audio = Move extremely quiet or invalid files out of the dataset when true.
+    ################
+    filter_broken_audio=false
+
+    ################
+    ### sequence_len = Fixed training clip length in milliseconds.
+    ################
+    sequence_len={sequence_len}
+
+    ################
+    ### freq_compression = Frequency compression mode used for spectrogram inputs.
+    ################
+    freq_compression={freq_compression}
+
+    ################
+    ### n_freq_bins = Number of frequency bins after compression.
+    ################
+    n_freq_bins={n_freq_bins}
+
+    ################
+    ### n_fft = FFT window size in samples.
+    ################
+    n_fft={n_fft}
+
+    ################
+    ### hop_length = FFT hop length in samples.
+    ################
+    hop_length={hop_length}
+
+    ################
+    ### sr = Audio sample rate used for training.
+    ################
+    sr={sr}
+
+    ################
+    ### augmentation = Enable ANIMAL-SPOT data augmentation during training.
+    ################
+    augmentation=true
+
+    ################
+    ### resnet = ResNet backbone depth.
+    ################
+    resnet={resnet}
+
+    ################
+    ### conv_kernel_size = Kernel size of the initial convolution.
+    ################
+    conv_kernel_size={conv_kernel_size}
+
+    ################
+    ### num_classes = Number of output classes.
+    ################
+    num_classes={num_classes}
+
+    ################
+    ### max_pool = Initial pooling strategy used by the network.
+    ################
+    max_pool={max_pool}
+
+    ################
+    ### min_max_norm = Use min-max normalization instead of the default 0/1-dB normalization.
+    ################
+    min_max_norm=true
+
+    ################
+    ### fmin = Minimum frequency in Hz retained in the spectrogram.
+    ################
+    fmin={fmin}
+
+    ################
+    ### fmax = Maximum frequency in Hz retained in the spectrogram.
+    ################
+    fmax={fmax}
+    """
+)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--data_root",
-        type=Path,
-        default=None,
-        help="Root containing dataset_<variant> folders (overrides .env/JSON).",
-    )
-    args = ap.parse_args()
+REQUIRED_SPLITS = ("train.csv", "val.csv", "test.csv")
 
-    repo_root = Path(os.getenv("REPO_ROOT", REPO_ROOT)).resolve()
 
-    json_path = repo_root / "tools" / "train_variants.json"
+def load_training_defaults() -> dict[str, object]:
+    json_path = REPO_ROOT / "tools" / "train_variants.json"
     if not json_path.exists():
         raise FileNotFoundError(f"Missing training variants JSON: {json_path}")
-    cfg = json.loads(json_path.read_text())
-    g = cfg["globals"]
+    config = json.loads(json_path.read_text(encoding="utf-8"))
+    globals_config = config.get("globals")
+    if not isinstance(globals_config, dict):
+        raise ValueError(f"{json_path} must contain a 'globals' object")
+    return globals_config
 
-    g["src_dir"] = os.getenv("SRC_DIR", g.get("src_dir", str(repo_root / "ANIMAL-SPOT")))
-    runs_root = Path(os.getenv("TRAINING_ROOT", os.getenv("TRAINING_RUNS_ROOT", g["runs_root"]))).resolve()
 
-    if args.data_root is not None:
-        data_root = args.data_root
-    else:
-        env_data_root = os.getenv("TRAINING_DATA_ROOT")
-        data_root = Path(env_data_root) if env_data_root else Path(g["data_root"])
+def discover_datasets(training_data_root: Path) -> list[Path]:
+    datasets = sorted(
+        path for path in training_data_root.iterdir()
+        if path.is_dir() and path.name.startswith("dataset_")
+    )
+    if not datasets:
+        raise RuntimeError(f"No dataset_* folders found under {training_data_root}")
+    return datasets
 
-    (runs_root / "job_logs").mkdir(parents=True, exist_ok=True)
 
-    data_root = Path(data_root).resolve()
-    if not data_root.exists():
-        raise FileNotFoundError(f"TRAINING_DATA_ROOT not found: {data_root}")
+def validate_dataset(dataset_dir: Path) -> None:
+    missing = [name for name in REQUIRED_SPLITS if not (dataset_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"{dataset_dir} missing required split files: {missing}")
 
-    dataset_folders = sorted(p for p in data_root.iterdir() if p.is_dir() and p.name.startswith("dataset_"))
-    if not dataset_folders:
-        raise RuntimeError(f"No dataset_* folders found under {data_root}")
+    referenced_files: set[Path] = set()
+    for split_name in REQUIRED_SPLITS:
+        split_path = dataset_dir / split_name
+        for raw_line in split_path.read_text(encoding="utf-8").splitlines():
+            filename = raw_line.strip()
+            if not filename:
+                continue
+            referenced_files.add(dataset_dir / filename)
 
-    config_paths: list[Path] = []
-    for idx, dataset_dir in enumerate(dataset_folders, start=1):
-        variant_name = f"v{idx}_{dataset_dir.name.replace('dataset_', '')}"
-        run_dir = runs_root / f"models/{variant_name}"
-        cfg_dir = repo_root / "TRAINING" / "cfg" / variant_name
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-
-        filled = TEMPLATE_CFG.format(
-            src_dir=g["src_dir"],
-            data_dir=dataset_dir,
-            runs_root=runs_root,
-            run_dir=run_dir,
-            sequence_len=g["sequence_len"],
-            n_fft=g["n_fft"],
-            hop_length=g["hop_length"],
+    missing_files = sorted(str(path) for path in referenced_files if not path.is_file())
+    if missing_files:
+        raise FileNotFoundError(
+            f"{dataset_dir} references missing WAV files:\n" + "\n".join(missing_files)
         )
-        cfg_path = cfg_dir / "alpaca_server.cfg"
-        cfg_path.write_text(filled)
-        config_paths.append(cfg_path)
 
-    sl = g["slurm"]
-    partition = os.getenv("SLURM_PARTITION", sl["partition"])
-    nodes = os.getenv("SLURM_NODES", str(sl["nodes"]))
-    gpus = os.getenv("SLURM_GPUS", str(sl["gpus"]))
-    cpus = os.getenv("SLURM_CPUS", str(sl["cpus"]))
-    time = sl["time"]
-    account = os.getenv("SLURM_ACCOUNT", sl["account"])
 
-    total = len(config_paths)
-    max_concurrency_json = int(sl.get("max_concurrency", total))
-    concurrency = max(1, min(total, int(os.getenv("SLURM_CONCURRENCY", max_concurrency_json))))
+def variant_name(index: int, dataset_dir: Path) -> str:
+    return f"v{index}_{dataset_dir.name.removeprefix('dataset_')}"
 
-    sbatch_txt = SBATCH_HEADER.format(
-        partition=partition,
-        nodes=nodes,
-        gpus=gpus,
-        cpus=cpus,
-        time=time,
-        account=account,
-        runs_root=runs_root,
-        repo_root=repo_root,
-        max_idx=total - 1,
-        concurrency=concurrency,
-        config_paths=" ".join(str(p) for p in config_paths),
+
+def render_training_config(
+    *,
+    dataset_dir: Path,
+    variant: str,
+    defaults: dict[str, object],
+    device: str,
+    num_workers: int,
+    training_root: Path,
+    src_dir: Path,
+) -> str:
+    run_root = training_root / "models" / variant
+    return TEMPLATE_CFG.format(
+        src_dir=src_dir,
+        data_dir=dataset_dir,
+        cache_dir=training_root / "cache",
+        model_dir=run_root / "models",
+        checkpoint_dir=run_root / "checkpoints",
+        log_dir=run_root / "logs",
+        summary_dir=run_root / "summaries",
+        max_train_epochs=defaults["max_train_epochs"],
+        epochs_per_eval=defaults["epochs_per_eval"],
+        batch_size=defaults["batch_size"],
+        num_workers=num_workers,
+        device=device,
+        lr=defaults["lr"],
+        beta1=defaults["beta1"],
+        lr_patience_epochs=defaults["lr_patience_epochs"],
+        lr_decay_factor=defaults["lr_decay_factor"],
+        early_stopping_patience_epochs=defaults["early_stopping_patience_epochs"],
+        sequence_len=defaults["sequence_len"],
+        freq_compression=defaults["freq_compression"],
+        n_freq_bins=defaults["n_freq_bins"],
+        n_fft=defaults["n_fft"],
+        hop_length=defaults["hop_length"],
+        sr=defaults["sr"],
+        resnet=defaults["resnet"],
+        conv_kernel_size=defaults["conv_kernel_size"],
+        num_classes=defaults["num_classes"],
+        max_pool=defaults["max_pool"],
+        fmin=defaults["fmin"],
+        fmax=defaults["fmax"],
     )
 
-    jobs_dir = repo_root / "TRAINING" / "jobs"
-    jobs_dir.mkdir(parents=True, exist_ok=True)
-    sbatch_path = jobs_dir / "train_models.sbatch"
-    sbatch_path.write_text(sbatch_txt)
 
-    print(f"✔ Generated {len(config_paths)} cfg files and Slurm job array script:")
-    for p in config_paths:
-        print("  ", p.relative_to(repo_root))
-    print("  ", sbatch_path.relative_to(repo_root))
+def prune_stale_configs(cfg_root: Path, expected_variants: set[str]) -> list[Path]:
+    removed: list[Path] = []
+    if not cfg_root.exists():
+        return removed
+    for path in sorted(cfg_root.iterdir()):
+        if path.is_dir() and path.name not in expected_variants:
+            shutil.rmtree(path)
+            removed.append(path)
+    return removed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prune", action="store_true", help="Remove stale generated cfg directories.")
+    args = parser.parse_args(argv)
+
+    config = load_pipeline_config()
+    defaults = load_training_defaults()
+    training_data_root = config.training_data_root
+    if not training_data_root.is_dir():
+        raise FileNotFoundError(f"TRAINING_DATA_ROOT not found: {training_data_root}")
+
+    datasets = discover_datasets(training_data_root)
+    for dataset_dir in datasets:
+        validate_dataset(dataset_dir)
+
+    cfg_root = REPO_ROOT / "TRAINING" / "cfg"
+    cfg_root.mkdir(parents=True, exist_ok=True)
+
+    written_paths: list[Path] = []
+    expected_variants: set[str] = set()
+    for index, dataset_dir in enumerate(datasets, start=1):
+        variant = variant_name(index, dataset_dir)
+        expected_variants.add(variant)
+        cfg_dir = cfg_root / variant
+        cfg_path = cfg_dir / "alpaca_server.cfg"
+        rendered = render_training_config(
+            dataset_dir=dataset_dir.resolve(),
+            variant=variant,
+            defaults=defaults,
+            device=config.device,
+            num_workers=config.num_workers,
+            training_root=config.training_root,
+            src_dir=config.src_dir,
+        )
+        atomic_write_text(cfg_path, rendered)
+        written_paths.append(cfg_path)
+
+    removed = prune_stale_configs(cfg_root, expected_variants) if args.prune else []
+
+    print(f"Generated {len(written_paths)} training config file(s):")
+    for path in written_paths:
+        print(path.relative_to(REPO_ROOT))
+    if removed:
+        print("Pruned stale config directories:")
+        for path in removed:
+            print(path.relative_to(REPO_ROOT))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
